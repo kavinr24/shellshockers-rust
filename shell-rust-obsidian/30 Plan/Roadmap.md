@@ -62,9 +62,10 @@
 - [x] Live 3D window (`--play3d`): runtime map asset fetch/cache, static instanced map (map 64 = 886 prefabs, 152,804 verts, 92,856 tris), dynamic mesh, HUD bitmap font, mouse capture, WASD/actions, camera smoothing, spawn facing.
 - [x] Live 3D verification: private map 64 movement/fire/reload/clean quit; public Teams game with 13 players, scoreboard, name tags, death overlay; uncached map 59 manifest download (1,026 prefabs, 510,259 verts, 302,417 tris).
 - [x] First-person EggK-47 viewmodel (camera-space boxes, recoil, bob) and refined scoreboard columns.
+- [x] Scope zoom/mask/reticle (`V`), muzzle flash, reload indicator, red damage flash, remote-player position smoothing, thinner tracers; 58 tests.
 - [ ] Decode lightmap format and skybox textures; apply full lighting/AO.
 - [ ] Local map collision/physics (walls, jump arc) to avoid server snaps.
-- [ ] Real player/weapon/item models (`models/egg.glb`), animations, grenades, hit markers, scope zoom.
+- [ ] Real player/weapon/item models (`models/egg.glb` needs Draco decode), animations, grenade arc, hit markers.
 - [ ] Audio (gunshots, footsteps, UI).
 - [ ] Main menu, server/region/map picker, settings, account/loadout UI.
 - [ ] Embedded/auth flow for sessions (replace the Python helper if possible).
@@ -89,6 +90,8 @@ See [[Live 3D Client]] for the current alpha, controls, architecture and known g
 - `532e4c4` Add wgpu 3D map viewer with offscreen screenshot mode
 - `3bd4851` Add live 3D game window with mouse look, HUD, and live map assets
 - `1b22a48` Add first-person weapon viewmodel and refine scoreboard HUD
+- `b77ca3a` Document live 3D client and update vault
+- `00c03da` Add scope zoom, combat feedback, and remote smoothing
 
 ## Risks
 

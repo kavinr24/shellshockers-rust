@@ -1,6 +1,6 @@
 # Live 3D Client
 
-Status (2026-12-16): **live 3D alpha** in `--play3d` (commits `28fc887`, `532e4c4`, `3bd4851`, `1b22a48`). This is the main path toward the desktop game replica. The terminal `--play` mode stays as a fallback and protocol tool.
+Status (2026-12-16): **live 3D alpha** in `--play3d` (commits `28fc887`, `532e4c4`, `3bd4851`, `1b22a48`, `00c03da`). This is the main path toward the desktop game replica. The terminal `--play` mode stays as a fallback and protocol tool.
 
 ## Run
 
@@ -36,7 +36,7 @@ Offline map checks:
 | `E` / `1` / `2` | Swap weapon / select slot |
 | `Q` | Throw grenade |
 | `F` | Melee |
-| `V` (hold) | Scope key bit |
+| `V` (hold) | Scope: 35° zoom, scope mask and reticle, viewmodel hidden; also sends the scope key bit |
 | `Tab` (hold) | Scoreboard (hides feed and death/capture panels) |
 | `Enter` | Open chat input; `Esc` cancels, `Enter` sends |
 | `Esc` | Release mouse first, then close window (or `Ctrl+C` in terminal) |
@@ -48,7 +48,7 @@ Offline map checks:
 - Stack: `wgpu 0.20` + `winit 0.30` + `glam 0.27`, `bytemuck`, `pollster`, `png`. No game engine or UI framework yet.
 - Map data: `src/mapdata.rs` decodes the live GLB prefab kit (POSITION, NORMAL, COLOR_0, indices) and bakes node transforms into `PrefabMesh`; manifest placements place prefabs at cell centres `(x+0.5, y, z+0.5)` with quarter-turn rotations. It also parses `sun`, `ambient`, `fog` and `render` into `MapLighting`.
 - Static scene: `src/render.rs` instances all non-`SPECIAL.*` manifest placements and builds one indexed static mesh (map 64: 886 placements, 152,804 vertices, 92,856 triangles; map 59: 1,026 prefabs, 510,259 vertices, 302,417 triangles). Shader `src/scene.wgsl` does vertex-colour directional + ambient lighting with fog.
-- Dynamic scene: `render_scene` draws remote eggs, beaks, guns, items, beams, explosions and the first-person EggK-47 viewmodel as coloured boxes/spheres/quads on top of the static mesh. The viewmodel uses camera-space boxes with recoil and move bob.
+- Dynamic scene: `render_scene` draws remote eggs, beaks, guns, items, thin beam tracers, explosions and the first-person EggK-47 viewmodel as coloured boxes/spheres/quads on top of the static mesh. The viewmodel uses camera-space boxes with recoil, shot kick, move bob and a muzzle flash. Remote player positions are smoothed toward server `syncThem` updates each frame (`remote_pos`, exponential blend). Scope zoom uses `Camera::view_proj_fov` / `RenderCore::render_scene_fov` (70° → 35°).
 - HUD: `src/liveview.rs` builds 2D overlay quads with a built-in 5×7 bitmap pixel font; shader `src/overlay.wgsl`. No external font or UI library.
 - Map assets: `src/assets.rs` is a small HTTPS client (`tokio-rustls`, `webpki-roots`) that downloads the map manifest JSON and caches assets under `analysis/maps/<idx>_<filename>/`. `models/map.glb` is reused from any cached map folder. Legacy `analysis/maps/map<idx>/` folders are still found.
 - Offline viewer: `--render <map dir>` opens a free-camera viewer; `--screenshot <png>` with `--camera x,y,z,yaw,pitch` renders one offscreen frame.
@@ -73,6 +73,7 @@ Tokio task: matchmaker -> game socket -> protocol -> World / LocalPredictor
 - **Public match (useast):** joined a public Teams game on map 64 (1947 packets, 0 decode errors). Scoreboard showed 13 players with team swatches and kill/death/score columns; remote name tags and team colours drew; death overlay and respawn hint worked after being killed while idle.
 - **Uncached map download:** private `--map 59` (Maze Runner Eggsmas) fetched the manifest at runtime over HTTPS, loaded 1,026 prefabs / 510,259 vertices / 302,417 triangles, and picked an open spawn view.
 - **Viewmodel:** live frame shows the blue EggK-47 body, dark rail, orange sight and green hands lower-right, with the HUD still readable.
+- **Combat feedback (commit `00c03da`):** live window verified scope zoom with black mask and reticle over a narrow FOV, reload indicator text (`RELOADING...`) next to ammo, muzzle flash at the gun barrel, red damage flash logic on HP/shield drop, and remote interpolation (unit tested, 58 tests). Tracer beams were thinned and started 1.4 units ahead of the eye after a live frame showed thick near-camera wedges; a later live rerun hit a useast server timeout before join, so the final thin-tracer tweak was not viewed live.
 
 ## Known gaps
 
@@ -81,7 +82,7 @@ Tokio task: matchmaker -> game socket -> protocol -> World / LocalPredictor
 - No lightmap decode, skybox textures, AO or real textures; geometry uses vertex colours only. Some white/transparent prefab parts show as white strips.
 - No audio, no main menu, no server/region/map picker UI yet (all via CLI flags), no account/loadout UI.
 - HUD font has uppercase letters, digits and basic punctuation only; no lowercase or accented characters.
-- No real weapon reload/scope/melee/grenade projectiles, no hit markers or damage numbers; explosions are simple spheres.
+- No real reload animation, melee swing, grenade projectile arc or scope lens distortion, and no hit markers or damage numbers; explosions are simple spheres. Muzzle flash, reload text and scope zoom/mask are in.
 - No text chat history log panel beyond the feed; scoreboard stats depend on live `die` packets (kills/deaths are tracked locally).
 - Window stays open after `--seconds` disconnect (shows disconnected panel) until closed manually.
 
