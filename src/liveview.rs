@@ -325,6 +325,35 @@ impl OverlayBuilder {
         self.rect(x + w - t, y + t, t, h - 2.0 * t, color);
     }
 
+    fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, color: [f32; 4]) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-4 {
+            return;
+        }
+        let nx = -dy / len * t * 0.5;
+        let ny = dx / len * t * 0.5;
+        let to_ndc = |x: f32, y: f32| {
+            [
+                x / self.width * 2.0 - 1.0,
+                1.0 - y / self.height * 2.0,
+            ]
+        };
+        let a = to_ndc(x0 + nx, y0 + ny);
+        let b = to_ndc(x0 - nx, y0 - ny);
+        let c = to_ndc(x1 - nx, y1 - ny);
+        let d = to_ndc(x1 + nx, y1 + ny);
+        self.vertices.extend_from_slice(&[
+            OverlayVertex { pos: a, color },
+            OverlayVertex { pos: b, color },
+            OverlayVertex { pos: c, color },
+            OverlayVertex { pos: a, color },
+            OverlayVertex { pos: c, color },
+            OverlayVertex { pos: d, color },
+        ]);
+    }
+
     fn text_width(text: &str, scale: f32) -> f32 {
         text.chars().count() as f32 * 6.0 * scale
     }
@@ -468,8 +497,12 @@ struct LiveWindow {
     scene_name: String,
     collision: Option<Arc<CollisionGrid>>,
     topdown: bool,
+    show_map: bool,
     scene_spawn: Camera,
     map_center: Vec3,
+    map_width: u32,
+    map_depth: u32,
+    map_footprint: Vec<bool>,
     map_spawns: Vec<(Vec3, f32)>,
     cam_pos: Vec3,
     cam_initialized: bool,
@@ -553,8 +586,12 @@ impl LiveWindow {
             scene_name: String::new(),
             collision: None,
             topdown: start_topdown,
+            show_map: false,
             scene_spawn: spawn,
             map_center: Vec3::ZERO,
+            map_width: 0,
+            map_depth: 0,
+            map_footprint: Vec::new(),
             map_spawns: Vec::new(),
             cam_pos: spawn.pos - Vec3::new(0.0, EYE_HEIGHT, 0.0),
             cam_initialized: false,
@@ -701,6 +738,9 @@ impl LiveWindow {
                 self.scene_name = scene.name.clone();
                 self.scene_spawn = scene.camera_start;
                 self.map_center = scene.center;
+                self.map_width = scene.width;
+                self.map_depth = scene.depth;
+                self.map_footprint = scene.footprint.clone();
                 self.map_spawns = scene.spawns.clone();
                 self.collision = Some(Arc::new(scene.collision.clone()));
                 self.core.set_scene(&scene);
@@ -925,6 +965,183 @@ impl LiveWindow {
         }
     }
 
+    fn build_world_map(
+        &self,
+        overlay: &mut OverlayBuilder,
+        snap: &Snapshot,
+        width: f32,
+        height: f32,
+        u: f32,
+        cx: f32,
+        cy: f32,
+    ) {
+        if !self.show_map || !self.scene_loaded || self.map_width == 0 || self.map_depth == 0 {
+            return;
+        }
+        let Some(collision) = self.collision.as_deref() else {
+            return;
+        };
+        let fs = (2.0 * u).max(1.0);
+        let panel_w = width * 0.86;
+        let panel_h = height * 0.92;
+        let px = cx - panel_w * 0.5;
+        let py = cy - panel_h * 0.5;
+        overlay.rect(px, py, panel_w, panel_h, [0.012, 0.018, 0.03, 0.97]);
+        overlay.outline(px, py, panel_w, panel_h, 2.0 * u, [0.28, 0.72, 0.95, 0.9]);
+        let layer = if snap.predicted_ready && snap.alive {
+            CollisionGrid::body_layer(snap.predicted.y)
+        } else if let Some(local) = snap.world.local() {
+            CollisionGrid::body_layer(local.pos.y)
+        } else {
+            0
+        };
+        let header = 32.0 * u;
+        let footer = 24.0 * u;
+        let title = format!(
+            "WHOLE MAP - {}  (N TO CLOSE)",
+            self.scene_name.to_ascii_uppercase()
+        );
+        overlay.text(
+            &title,
+            px + 14.0 * u,
+            py + 10.0 * u,
+            fs * 1.05,
+            [1.0, 0.86, 0.25, 1.0],
+        );
+        overlay.text_right(
+            &format!("WALLS AT LAYER Y{layer}"),
+            px + panel_w - 14.0 * u,
+            py + 12.0 * u,
+            fs * 0.82,
+            [0.82, 0.86, 0.9, 0.9],
+        );
+        let avail_w = panel_w - 28.0 * u;
+        let avail_h = panel_h - header - footer;
+        let mw_cells = self.map_width as f32;
+        let md_cells = self.map_depth as f32;
+        let scale = (avail_w / mw_cells).min(avail_h / md_cells);
+        let map_w = mw_cells * scale;
+        let map_h = md_cells * scale;
+        let mx = px + 14.0 * u + (avail_w - map_w) * 0.5;
+        let my = py + header + (avail_h - map_h) * 0.5;
+        overlay.rect(mx, my, map_w, map_h, [0.02, 0.028, 0.04, 1.0]);
+        let floor_a = [0.10, 0.19, 0.15, 1.0];
+        let floor_b = [0.12, 0.22, 0.17, 1.0];
+        let wall_color = [0.62, 0.69, 0.76, 1.0];
+        let cell_px = scale + 0.35;
+        for z in 0..self.map_depth {
+            for x in 0..self.map_width {
+                let idx = z as usize * self.map_width as usize + x as usize;
+                let floor = self.map_footprint.get(idx).copied().unwrap_or(false);
+                let wall = collision.is_solid_cell(x as i32, layer, z as i32);
+                if !floor && !wall {
+                    continue;
+                }
+                let color = if wall {
+                    wall_color
+                } else if (x + z) % 2 == 0 {
+                    floor_a
+                } else {
+                    floor_b
+                };
+                overlay.rect(
+                    mx + x as f32 * scale,
+                    my + z as f32 * scale,
+                    cell_px,
+                    cell_px,
+                    color,
+                );
+            }
+        }
+        overlay.outline(mx, my, map_w, map_h, 1.5 * u, [0.35, 0.45, 0.55, 0.9]);
+        for (_, item) in &snap.world.items {
+            let p = net_vec(item.pos);
+            if p.x < 0.0 || p.z < 0.0 || p.x > mw_cells || p.z > md_cells {
+                continue;
+            }
+            let sx = mx + p.x / mw_cells * map_w;
+            let sy = my + p.z / md_cells * map_h;
+            let s = (scale * 0.20).clamp(1.5 * u, 3.0 * u);
+            let mut color = item_color(item.kind);
+            color[3] = 1.0;
+            overlay.rect(sx - s, sy - s, s * 2.0, s * 2.0, color);
+        }
+        if let Some(spatula) = &snap.world.spatula {
+            if spatula.controlled_by == 0 {
+                let p = net_vec(spatula.pos);
+                if p.x >= 0.0
+                    && p.z >= 0.0
+                    && p.x <= mw_cells
+                    && p.z <= md_cells
+                    && p.length_squared() > 0.01
+                {
+                    let sx = mx + p.x / mw_cells * map_w;
+                    let sy = my + p.z / md_cells * map_h;
+                    let s = (scale * 0.35).clamp(2.5 * u, 5.0 * u);
+                    overlay.rect(sx - s, sy - s, s * 2.0, s * 2.0, [1.0, 0.35, 0.9, 1.0]);
+                    overlay.outline(
+                        sx - s,
+                        sy - s,
+                        s * 2.0,
+                        s * 2.0,
+                        u,
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                }
+            }
+        }
+        for (id, player) in &snap.world.players {
+            let is_me = Some(*id) == snap.my_id;
+            if !player.alive || !player.playing || (is_me && !snap.predicted_ready) {
+                continue;
+            }
+            let p = if is_me {
+                snap.predicted
+            } else {
+                net_vec(player.pos)
+            };
+            if p.x < 0.0 || p.z < 0.0 || p.x > mw_cells || p.z > md_cells {
+                continue;
+            }
+            let sx = mx + p.x / mw_cells * map_w;
+            let sy = my + p.z / md_cells * map_h;
+            let yaw = if is_me { self.yaw } else { player.yaw };
+            let (fx, fz) = (-yaw.sin(), -yaw.cos());
+            let r = (scale * 0.42).clamp(3.0 * u, 6.0 * u);
+            let color = if is_me {
+                [0.25, 0.72, 1.0, 1.0]
+            } else {
+                team_color(player.team, player.id)
+            };
+            overlay.line(
+                sx,
+                sy,
+                sx + fx * r * 3.0,
+                sy + fz * r * 3.0,
+                (1.8 * u).max(1.0),
+                color,
+            );
+            overlay.rect(sx - r, sy - r, r * 2.0, r * 2.0, color);
+            if is_me {
+                overlay.outline(
+                    sx - r - 1.5 * u,
+                    sy - r - 1.5 * u,
+                    r * 2.0 + 3.0 * u,
+                    r * 2.0 + 3.0 * u,
+                    1.5 * u,
+                    [1.0, 1.0, 1.0, 1.0],
+                );
+            }
+        }
+        overlay.text(
+            "GREEN = FLOOR   GREY = WALL   BLUE = YOU/TEAM   RED = ENEMY   YELLOW = ITEM   MAGENTA = SPATULA",
+            px + 14.0 * u,
+            py + panel_h - 17.0 * u,
+            fs * 0.68,
+            [0.82, 0.86, 0.9, 0.8],
+        );
+    }
+
     fn build_hud(
         &self,
         overlay: &mut OverlayBuilder,
@@ -1087,13 +1304,24 @@ impl LiveWindow {
             } else {
                 self.scene_name.to_ascii_uppercase()
             };
-            let view_tag = if self.topdown { "  |  TOP-DOWN [M]" } else { "" };
             overlay.text(
-                &format!("{mode}  |  {map_name}{view_tag}"),
+                &format!("{mode}  |  {map_name}"),
                 20.0 * u,
                 16.0 * u,
                 fs,
                 white,
+            );
+            let view_tag = if self.topdown {
+                "TOP-DOWN [M]  |  MAP [N]"
+            } else {
+                "MAP [N]"
+            };
+            overlay.text(
+                view_tag,
+                20.0 * u,
+                34.0 * u,
+                fs * 0.72,
+                dim,
             );
             let score = format!(
                 "BLUE {}    RED {}",
@@ -1187,7 +1415,7 @@ impl LiveWindow {
 
             if self.captured && !self.chat_active {
                 overlay.text_centered(
-                    "WASD MOVE  SPACE JUMP  LMB/J FIRE  R RELOAD  E SWAP  Q GRENADE  F MELEE  V SCOPE  M VIEW  TAB SCORES  ENTER CHAT",
+                    "WASD MOVE  SPACE JUMP  LMB/J FIRE  R RELOAD  E SWAP  Q GRENADE  F MELEE  V SCOPE  M VIEW  N MAP  TAB SCORES  ENTER CHAT  P FOCUS",
                     cx,
                     height - 20.0 * u,
                     fs * 0.72,
@@ -1277,6 +1505,10 @@ impl LiveWindow {
             overlay.text(&text, bx + 10.0 * u, by + 9.0 * u, fs, white);
         }
 
+        if self.show_map {
+            self.build_world_map(overlay, snap, width, height, u, cx, cy);
+        }
+
         // Death / disconnect / loading / click-to-play panels.
         if !snap.joined && !snap.finished {
             overlay.text_centered(
@@ -1338,19 +1570,31 @@ impl LiveWindow {
                 2.0 * u,
                 [0.25, 0.65, 0.85, 0.8],
             );
-            overlay.text_centered("CLICK TO PLAY", cx, cy - 52.0 * u, fs * 2.1, white);
+            let heading = if snap.joined {
+                "UNFOCUSED - CURSOR FREE"
+            } else {
+                "CLICK TO PLAY"
+            };
+            overlay.text_centered(heading, cx, cy - 52.0 * u, fs * 2.1, white);
             overlay.text_centered(
-                "WASD MOVE  SPACE JUMP  LEFT CLICK FIRE  V SCOPE",
+                "GAME STAYS CONNECTED. CLICK THE WINDOW OR PRESS P TO RESUME.",
                 cx,
-                cy - 6.0 * u,
-                fs * 0.9,
+                cy - 12.0 * u,
+                fs * 0.85,
+                [1.0, 0.84, 0.3, 0.95],
+            );
+            overlay.text_centered(
+                "WASD MOVE  SPACE JUMP  LMB/J FIRE  V SCOPE  M VIEW  N MAP  TAB SCORES  ENTER CHAT",
+                cx,
+                cy + 16.0 * u,
+                fs * 0.85,
                 dim,
             );
             overlay.text_centered(
-                "R RELOAD  E SWAP  Q GRENADE  F MELEE  M VIEW  TAB SCORES  ENTER CHAT  ESC RELEASE",
+                "P OR CLICK = FOCUS   ESC = RELEASE   ESC AGAIN OR CLOSE WINDOW = QUIT",
                 cx,
-                cy + 18.0 * u,
-                fs * 0.9,
+                cy + 38.0 * u,
+                fs * 0.75,
                 dim,
             );
             if snap.joined && !snap.alive && self.scene_loaded {
@@ -1473,13 +1717,9 @@ impl LiveWindow {
                     self.cam_pos = target;
                     self.cam_initialized = true;
                 } else {
-                    let diff = target - self.cam_pos;
-                    if diff.length() > 2.5 {
-                        self.cam_pos = target;
-                    } else {
-                        let follow = 1.0 - (-22.0 * dt).exp();
-                        self.cam_pos += diff * follow;
-                    }
+                    // Prediction already runs at 120 Hz; follow it directly so
+                    // keyboard movement has no extra camera smoothing delay.
+                    self.cam_pos = target;
                 }
             } else if !self.cam_initialized {
                 self.cam_pos = spawn_eye;
@@ -1588,7 +1828,7 @@ impl ApplicationHandler for LiveApp {
         }
         match LiveWindow::new(event_loop, self.live.clone(), self.start_topdown) {
             Ok(state) => {
-                println!("[live] window open; click to capture mouse, Esc releases, close window to quit");
+                println!("[live] window open; click to capture mouse, P releases/recaptures, N opens 2D map, Esc releases, close window to quit");
                 state.window.request_redraw();
                 self.state = Some(state);
             }
@@ -1672,6 +1912,23 @@ impl ApplicationHandler for LiveApp {
                                 }
                             }
                         }
+                        return;
+                    }
+                    if code == KeyCode::KeyP && !event.repeat {
+                        if state.captured {
+                            state.release_cursor();
+                            println!("[live] unfocused: cursor is free, game stays connected");
+                        } else {
+                            state.capture_cursor();
+                        }
+                        return;
+                    }
+                    if code == KeyCode::KeyN && !event.repeat {
+                        state.show_map = !state.show_map;
+                        println!(
+                            "[live] 2D map: {}",
+                            if state.show_map { "open" } else { "closed" }
+                        );
                         return;
                     }
                     if code == KeyCode::Escape {

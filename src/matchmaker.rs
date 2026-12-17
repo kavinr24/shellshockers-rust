@@ -185,6 +185,82 @@ pub fn find_game_request(
     request
 }
 
+/// Extract a game code from a share link (`https://shellshock.io/#code`),
+/// a bare `#code`, or a plain code. The matchmaker expects lower case.
+pub fn parse_game_code(input: &str) -> Result<String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        bail!("game link or code is empty");
+    }
+    let candidate = if let Some(index) = raw.find('#') {
+        &raw[index + 1..]
+    } else if raw.starts_with("http://") || raw.starts_with("https://") {
+        if let Some(index) = raw.find("/game/") {
+            &raw[index + 6..]
+        } else {
+            bail!("game link has no #code part: {raw:?}");
+        }
+    } else {
+        raw
+    };
+    let code = candidate
+        .split(['?', '&', '/'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if code.is_empty()
+        || !code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("invalid game link or code: {input:?}");
+    }
+    Ok(code)
+}
+
+/// Build the matchmaker `joinGame` request used for share links and private
+/// game codes (the browser calls this `joinPrivateGame`).
+pub fn join_game_request(session_id: &str, game_code: &str) -> Value {
+    json!({
+        "command": "joinGame",
+        "id": game_code.to_ascii_lowercase(),
+        "observe": false,
+        "sessionId": session_id,
+    })
+}
+
+/// Resolve a game share code to its server with the matchmaker.
+pub async fn join_game(session_id: &str, game_code: &str) -> Result<GameFound> {
+    let mut ws = connect(MATCHMAKER_URL).await?;
+    let request = join_game_request(session_id, game_code);
+    send_json(&mut ws, &request).await?;
+
+    let found = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(message) = ws.next().await {
+            let message = message.context("matchmaker socket error")?;
+            if let Message::Text(text) = message {
+                let value: Value = serde_json::from_str(&text)
+                    .with_context(|| format!("invalid matchmaker JSON: {text}"))?;
+                if let Some(error) = value.get("error") {
+                    bail!("matchmaker rejected joinGame: {error}");
+                }
+                if value.get("command").and_then(Value::as_str) == Some("gameFound") {
+                    let found: GameFound =
+                        serde_json::from_value(value).context("invalid gameFound payload")?;
+                    let _ = ws.close(None).await;
+                    return Ok::<GameFound, anyhow::Error>(found);
+                }
+            }
+        }
+        bail!("matchmaker closed before sending gameFound")
+    })
+    .await
+    .context("timed out waiting for gameFound")??;
+
+    Ok(found)
+}
+
 /// Send `findGame` and wait for `gameFound`.
 pub async fn find_game(
     session_id: &str,
@@ -240,6 +316,32 @@ mod tests {
 
         let no_map = find_game_request("session-id", "useast", 1, 3, None);
         assert!(no_map.get("map").is_none());
+    }
+
+    #[test]
+    fn parses_share_links_and_plain_codes() {
+        assert_eq!(
+            parse_game_code("https://shellshock.io/#Care-Room-Pack").unwrap(),
+            "care-room-pack"
+        );
+        assert_eq!(parse_game_code("#text-jaws-team").unwrap(), "text-jaws-team");
+        assert_eq!(parse_game_code("  cats-farm-keep  ").unwrap(), "cats-farm-keep");
+        assert_eq!(
+            parse_game_code("https://shellshock.io/#abc123?utm=1").unwrap(),
+            "abc123"
+        );
+        assert!(parse_game_code("").is_err());
+        assert!(parse_game_code("https://shellshock.io/").is_err());
+        assert!(parse_game_code("bad code!").is_err());
+    }
+
+    #[test]
+    fn join_game_request_uses_lowercase_code() {
+        let request = join_game_request("session-id", "Care-Room-Pack");
+        assert_eq!(request["command"], "joinGame");
+        assert_eq!(request["id"], "care-room-pack");
+        assert_eq!(request["observe"], false);
+        assert_eq!(request["sessionId"], "session-id");
     }
 }
 

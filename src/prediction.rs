@@ -106,17 +106,12 @@ impl LocalPredictor {
         self.history.clear();
     }
 
-    /// Advance prediction by `dt` seconds with the given view and keys.
-    pub fn step(&mut self, dt: f32, yaw: f32, keys: u8) {
-        if !self.initialized || dt <= 0.0 {
-            return;
-        }
+    fn simulate_and_record(&mut self, dt: f32, yaw: f32, keys: u8, state_idx: u8) {
         let next = simulate_step(self.predicted, keys, yaw, dt, self.collision.as_deref());
         self.predicted = next;
         self.steps += 1;
-        self.state_idx = self.state_idx.wrapping_add(1);
         self.history.push_back(HistoryStep {
-            state_idx: self.state_idx,
+            state_idx,
             keys,
             yaw,
             dt,
@@ -124,6 +119,34 @@ impl LocalPredictor {
         });
         while self.history.len() > HISTORY_CAP {
             self.history.pop_front();
+        }
+    }
+
+    /// Advance prediction by `dt` seconds with the given view and keys.
+    /// One 30 Hz wire sample per call (used by headless and terminal modes).
+    pub fn step(&mut self, dt: f32, yaw: f32, keys: u8) {
+        if !self.initialized || dt <= 0.0 {
+            return;
+        }
+        self.state_idx = self.state_idx.wrapping_add(1);
+        self.simulate_and_record(dt, yaw, keys, self.state_idx);
+    }
+
+    /// Advance prediction at a finer rate between outgoing wire samples.
+    /// Steps are tagged with the next sample index, so a server ack still
+    /// anchors at the matching 30 Hz sample boundary.
+    pub fn step_fine(&mut self, dt: f32, yaw: f32, keys: u8) {
+        if !self.initialized || dt <= 0.0 {
+            return;
+        }
+        let next_idx = self.state_idx.wrapping_add(1);
+        self.simulate_and_record(dt, yaw, keys, next_idx);
+    }
+
+    /// Close the current outgoing 30 Hz sample after its fine steps.
+    pub fn advance_sample(&mut self) {
+        if self.initialized {
+            self.state_idx = self.state_idx.wrapping_add(1);
         }
     }
 
@@ -308,6 +331,41 @@ mod tests {
         assert!(p.reconcile(far, Some(3), false));
         assert!((p.predicted.z - far.z).abs() < 1e-4);
         assert_eq!(p.snaps, 1);
+    }
+
+    #[test]
+    fn fine_steps_replay_against_wire_sample_acks() {
+        let mut p = LocalPredictor::default();
+        let start = origin();
+        p.reset(start);
+        let fine_dt = 1.0 / 120.0;
+        for _ in 0..3 {
+            for _ in 0..4 {
+                p.step_fine(fine_dt, 0.0, KEY_FORWARD);
+            }
+            p.advance_sample();
+        }
+        let after3 = p.predicted;
+        assert!((after3.z - (start.z - MOVE_SPEED / 10.0)).abs() < 1e-4);
+
+        // First ack names sample 0: replay all fine steps from the server start.
+        assert!(!p.reconcile(start, Some(0), false));
+        assert!((p.predicted.z - after3.z).abs() < 1e-4);
+
+        // Ack sample 3 with a small server correction; unacked fine steps replay.
+        for _ in 0..4 {
+            p.step_fine(fine_dt, 0.0, KEY_FORWARD);
+        }
+        let tail = MOVE_SPEED / 30.0;
+        let after_tail = p.predicted;
+        let server3 = Vec3 {
+            z: after3.z - 0.02,
+            ..after3
+        };
+        assert!(!p.reconcile(server3, Some(3), false));
+        assert!((p.predicted.z - (server3.z - tail)).abs() < 1e-4);
+        assert!((p.predicted.z - (after_tail.z - 0.02)).abs() < 1e-4);
+        assert_eq!(p.snaps, 0);
     }
 
     #[test]

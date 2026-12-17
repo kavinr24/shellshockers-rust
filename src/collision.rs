@@ -53,7 +53,6 @@ impl CollisionGrid {
         grid
     }
 
-    #[allow(dead_code)]
     pub fn is_solid_cell(&self, x: i32, y: i32, z: i32) -> bool {
         self.solid.contains(&(x, y, z))
     }

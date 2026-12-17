@@ -103,6 +103,10 @@ pub struct SceneData {
     pub spawns: Vec<(Vec3, f32)>,
     /// Cell collision grid from the same manifest (used by the live predictor and top-down camera).
     pub collision: CollisionGrid,
+    /// Map grid size in cells and XZ footprint used by the full 2D map overlay.
+    pub width: u32,
+    pub depth: u32,
+    pub footprint: Vec<bool>,
     pub placements_drawn: usize,
     pub missing_kinds: Vec<String>,
 }
@@ -171,10 +175,18 @@ impl SceneData {
         let mut placements_drawn = 0usize;
         let mut missing: HashSet<String> = HashSet::new();
         let mut solid_cells: HashSet<(i32, i32, i32)> = HashSet::new();
+        let mut footprint = vec![false; (manifest.width * manifest.depth) as usize];
         for (kind, placement) in manifest.placements() {
             // Marker and dynamic overlay cells are not static map geometry.
             if kind.starts_with("SPECIAL.") || kind.starts_with("DYNAMIC.") {
                 continue;
+            }
+            if placement.x >= 0
+                && placement.z >= 0
+                && placement.x < manifest.width as i32
+                && placement.z < manifest.depth as i32
+            {
+                footprint[placement.z as usize * manifest.width as usize + placement.x as usize] = true;
             }
             solid_cells.insert((placement.x, placement.y, placement.z));
             let Some(prefab) = geometry.get(kind) else {
@@ -247,6 +259,9 @@ impl SceneData {
             center: grid_center,
             spawns,
             collision,
+            width: manifest.width,
+            depth: manifest.depth,
+            footprint,
             placements_drawn,
             missing_kinds,
         })
@@ -267,6 +282,9 @@ impl SceneData {
             center: Vec3::ZERO,
             spawns: Vec::new(),
             collision: CollisionGrid::default(),
+            width: 0,
+            depth: 0,
+            footprint: Vec::new(),
             placements_drawn: 0,
             missing_kinds: Vec::new(),
         }

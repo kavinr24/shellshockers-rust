@@ -128,6 +128,11 @@ pub fn game_url(found: &GameFound) -> String {
     format!("wss://{host}/game/{}", found.id)
 }
 
+/// Browser share link for a live game (`<root>#<game id>`).
+pub fn game_share_link(found: &GameFound) -> String {
+    format!("https://shellshock.io/#{}", found.id)
+}
+
 /// Build the binary `joinGame` packet sent right after `socketReady`.
 pub fn build_join_packet(
     found: &GameFound,
@@ -217,11 +222,14 @@ pub async fn run_game(
     let mut sync_tick = tokio::time::interval(Duration::from_nanos(33_333_333));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sync_tick.tick().await; // consume the immediate first tick
+    let mut pred_tick = tokio::time::interval(Duration::from_micros(8_333));
+    pred_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pred_tick.tick().await; // consume the immediate first tick
     let mut keepalive_tick =
         tokio::time::interval(opts.keepalive.unwrap_or(Duration::from_secs(15)));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_tick.tick().await; // consume the immediate first tick
-    let mut ui_tick = tokio::time::interval(Duration::from_millis(50));
+    let mut ui_tick = tokio::time::interval(Duration::from_millis(16));
     ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ui_tick.tick().await; // consume the immediate first tick
     let deadline = opts.duration;
@@ -240,6 +248,22 @@ pub async fn run_game(
                 glog!("[game] run duration reached, closing socket");
                 let _ = ws.close(None).await;
                 break;
+            }
+            _ = pred_tick.tick(), if opts.control && joined && live.is_some() => {
+                if alive {
+                    let shared = live.as_ref().expect("live checked above");
+                    let (keys, yaw, collision) = {
+                        let view = shared.lock();
+                        (view.input.keys(), view.input.yaw as f32, view.collision.clone())
+                    };
+                    if collision.is_some() {
+                        predictor.collision = collision;
+                    }
+                    predictor.step_fine(1.0 / 120.0, yaw, keys);
+                    let mut view = shared.lock();
+                    view.predicted = predictor.predicted;
+                    view.predicted_ready = predictor.initialized;
+                }
             }
             _ = ui_tick.tick(), if play || live.is_some() => {
                 if play {
@@ -346,7 +370,13 @@ pub async fn run_game(
                 }
                 if alive {
                     if let Some(key) = coords_key {
-                        predictor.step(1.0 / 30.0, input.yaw as f32, input.keys());
+                        if live.is_some() {
+                            // The 120 Hz prediction tick already moved the player;
+                            // close this 30 Hz wire sample for ack mapping.
+                            predictor.advance_sample();
+                        } else {
+                            predictor.step(1.0 / 30.0, input.yaw as f32, input.keys());
+                        }
                         pending_samples.push(input.outgoing_sample(key));
                         if pending_samples.len() == 3 {
                             let samples = [
@@ -905,6 +935,14 @@ mod tests {
         assert_eq!(
             game_url(&found),
             "wss://game.example.com/game/cats-farm-keep"
+        );
+    }
+
+    #[test]
+    fn share_link_uses_game_id() {
+        assert_eq!(
+            game_share_link(&test_game()),
+            "https://shellshock.io/#cats-farm-keep"
         );
     }
 

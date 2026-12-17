@@ -39,6 +39,8 @@ OPTIONS:
   --game-type <0-3>    0 FFA, 1 Teams, 2 Spatula, 3 KOTC (default: 2)
   --play-type <0-2>    0 join public, 1 create private, 2 join private (default: 0)
   --map <idx>          Map index 0-115 for create private (requires --play-type 1)
+  --game <link|code>   Join a game from a share link (https://shellshock.io/#code)
+                       or a plain game code
   --list-maps          Print the live map catalog and exit
   --inspect-map-dir <dir>  Parse a map folder from tools/map_assets.py and print stats
   --render <dir>       Open the 3D map viewer for a map folder (manifest + map.glb)
@@ -65,7 +67,8 @@ OPTIONS:
 3D CONTROLS (--play3d):
   Click window to capture the mouse. W A S D move, Space jump/respawn, LMB/J fire,
   R reload, E/1/2 swap, Q grenade, F melee, V hold scope, M toggle top-down view,
-  Tab hold scoreboard, Enter chat, Esc release mouse then close window.
+  N toggle full 2D map, Tab hold scoreboard, Enter chat, P release/recapture mouse
+  without leaving the game, Esc release mouse then close window.
 
 PLAY CONTROLS (--play):
   W A S D move, Space jump, V scope, J hold fire, R reload, E swap weapon,
@@ -83,6 +86,7 @@ struct Args {
     game_type: u8,
     play_type: u8,
     map: Option<u8>,
+    game: Option<String>,
     list_maps: bool,
     inspect_map_dir: Option<PathBuf>,
     render: Option<PathBuf>,
@@ -113,6 +117,7 @@ impl Default for Args {
             game_type: 2,
             play_type: 0,
             map: None,
+            game: None,
             list_maps: false,
             inspect_map_dir: None,
             render: None,
@@ -170,6 +175,9 @@ fn parse_args() -> Result<Args> {
                     );
                 }
                 parsed.map = Some(idx);
+            }
+            "--game" | "--join" | "--game-link" => {
+                parsed.game = Some(next_value(&mut args, &arg)?)
             }
             "--list-maps" => parsed.list_maps = true,
             "--inspect-map-dir" => {
@@ -265,6 +273,12 @@ fn parse_args() -> Result<Args> {
     if parsed.map.is_some() && parsed.play_type != 1 {
         bail!("--map requires --play-type 1 (create private)");
     }
+    if parsed.game.is_some() && parsed.map.is_some() {
+        bail!("--game and --map cannot be used together");
+    }
+    if let Some(game) = &parsed.game {
+        matchmaker::parse_game_code(game)?;
+    }
     if parsed.screenshot.is_some() && parsed.render.is_none() {
         bail!("--screenshot requires --render <dir>");
     }
@@ -304,16 +318,6 @@ async fn run(args: Args) -> Result<()> {
         render::run_viewer(scene, camera)?;
         return Ok(());
     }
-    println!("[match] fetching regions from matchmaker...");
-    let mut regions = matchmaker::fetch_regions().await?;
-    println!("[match] probing {} regions...", regions.len());
-    matchmaker::probe_regions(&mut regions).await;
-    matchmaker::print_regions(&regions);
-
-    if args.list_regions {
-        return Ok(());
-    }
-
     let session = Session::load(&args.session)?;
     println!(
         "[main] loaded session {} from {} (savedAt={})",
@@ -325,31 +329,52 @@ async fn run(args: Args) -> Result<()> {
             .unwrap_or_else(|| "unknown".to_string())
     );
 
-    let chosen = matchmaker::choose_region(&regions, args.region.as_deref())?;
-    println!(
-        "[main] selected region {} (ping={})",
-        chosen.id,
-        chosen
-            .ping_ms
-            .map(|ms| format!("{ms} ms"))
-            .unwrap_or_else(|| "n/a".to_string())
-    );
+    let found = if let Some(input) = &args.game {
+        let code = matchmaker::parse_game_code(input)?;
+        println!("[match] joining game link/code {code:?} via matchmaker...");
+        matchmaker::join_game(&session.session_id, &code).await?
+    } else {
+        println!("[match] fetching regions from matchmaker...");
+        let mut regions = matchmaker::fetch_regions().await?;
+        println!("[match] probing {} regions...", regions.len());
+        matchmaker::probe_regions(&mut regions).await;
+        matchmaker::print_regions(&regions);
 
-    println!(
-        "[match] findGame region={} playType={} gameType={} ...",
-        chosen.id, args.play_type, args.game_type
-    );
-    let found = matchmaker::find_game(
-        &session.session_id,
-        &chosen.id,
-        args.play_type,
-        args.game_type,
-        args.map,
-    )
-    .await?;
+        if args.list_regions {
+            return Ok(());
+        }
+
+        let chosen = matchmaker::choose_region(&regions, args.region.as_deref())?;
+        println!(
+            "[main] selected region {} (ping={})",
+            chosen.id,
+            chosen
+                .ping_ms
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| "n/a".to_string())
+        );
+
+        println!(
+            "[match] findGame region={} playType={} gameType={} ...",
+            chosen.id, args.play_type, args.game_type
+        );
+        matchmaker::find_game(
+            &session.session_id,
+            &chosen.id,
+            args.play_type,
+            args.game_type,
+            args.map,
+        )
+        .await?
+    };
     println!(
         "[match] gameFound: region={} subdomain={} id={} uuid={} private={} noobLobby={}",
         found.region, found.subdomain, found.id, found.uuid, found.private, found.noob_lobby
+    );
+    println!(
+        "[match] share link: {}   (game code: {})",
+        game::game_share_link(&found),
+        found.id
     );
 
     let player_name = args.name.unwrap_or_else(|| default_name(&session));
