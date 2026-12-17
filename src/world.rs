@@ -273,12 +273,19 @@ pub struct JoinedInfo {
     pub is_private: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingSwap {
+    pub slot: u8,
+    /// Acks to wait before treating the new slot as active (server applies swap
+    /// between sync frames and does not echo our own swapWeapon).
+    pub acks_left: u8,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SpatulaState {
     pub pos: Vec3,
     pub controlled_by: u8,
     pub controlled_by_team: u8,
-    pub extra: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -301,6 +308,8 @@ pub struct World {
     pub balance: Option<u32>,
     pub local_hits_taken: u32,
     pub local_shots_seen: u32,
+    #[serde(skip)]
+    pub pending_swap: Option<PendingSwap>,
 }
 
 impl Default for World {
@@ -324,6 +333,7 @@ impl Default for World {
             balance: None,
             local_hits_taken: 0,
             local_shots_seen: 0,
+            pending_swap: None,
         }
     }
 }
@@ -347,6 +357,17 @@ impl World {
 
     pub fn local_pos(&self) -> Vec3 {
         self.local().map(|p| p.pos).unwrap_or_default()
+    }
+
+    /// Record a locally sent swapWeapon. The active slot switches after two
+    /// server acks, matching live server timing.
+    pub fn request_local_swap(&mut self, slot: u8) {
+        let slot = slot.min(1);
+        if self.local().is_some_and(|p| p.active_slot == slot) {
+            self.pending_swap = None;
+            return;
+        }
+        self.pending_swap = Some(PendingSwap { slot, acks_left: 2 });
     }
 
     pub fn player_name(&self, id: u8) -> String {
@@ -489,11 +510,26 @@ impl World {
             }
             Packet::SyncMe(s) => {
                 self.local_server_state_idx = s.server_state_idx;
+                let mut activate_slot = None;
+                if let Some(pending) = self.pending_swap.as_mut() {
+                    pending.acks_left = pending.acks_left.saturating_sub(1);
+                    if pending.acks_left == 0 {
+                        activate_slot = Some(pending.slot.min(1));
+                    }
+                }
+                if activate_slot.is_some() {
+                    self.pending_swap = None;
+                }
                 let player = self.ensure_player(s.player_id);
+                if let Some(slot) = activate_slot {
+                    player.active_slot = slot;
+                }
+                let slot = player.active_slot.min(1) as usize;
                 player.pos = s.pos;
                 player.climbing = s.climbing;
-                player.ammo[0].rounds = s.rounds;
-                player.ammo[0].store = s.store;
+                // The live ack reports rounds/store for the active weapon slot.
+                player.ammo[slot].rounds = s.rounds;
+                player.ammo[slot].store = s.store;
             }
             Packet::Die(d) => self.apply_die(d),
             Packet::HitThem { player_id, hp } => {
@@ -556,6 +592,9 @@ impl World {
                     if me == Some(r.player_id) {
                         self.local_server_state_idx = 0;
                     }
+                    if me == Some(r.player_id) {
+                        self.pending_swap = None;
+                    }
                 }
                 let name = self.player_name(r.player_id);
                 self.push_feed(
@@ -575,7 +614,6 @@ impl World {
                             pos: m.spatula_pos,
                             controlled_by: m.controlled_by,
                             controlled_by_team: m.controlled_by_team,
-                            extra: m.extra,
                         });
                     }
                     Some(3) => {
@@ -607,6 +645,9 @@ impl World {
                 );
             }
             Packet::ChangeCharacter(c) => {
+                if self.me == Some(c.player_id) {
+                    self.pending_swap = None;
+                }
                 if let Some(player) = self.players.get_mut(&c.player_id) {
                     let primary = primary_weapon(c.class_idx);
                     player.class_idx = c.class_idx;
@@ -636,6 +677,9 @@ impl World {
                 player_id,
                 weapon_idx,
             } => {
+                if self.me == Some(*player_id) {
+                    self.pending_swap = None;
+                }
                 if let Some(player) = self.players.get_mut(player_id) {
                     player.active_slot = (*weapon_idx).min(1);
                 }
@@ -1102,7 +1146,6 @@ mod tests {
             },
             controlled_by: 2,
             controlled_by_team: 2,
-            extra: 47,
             kotc: None,
         }));
         assert_eq!(world.team1, 3);
@@ -1154,6 +1197,71 @@ mod tests {
             },
         }));
         assert_eq!(world.local().unwrap().grenades, 2);
+    }
+
+    #[test]
+    fn local_swap_switches_active_slot_after_two_acks() {
+        let mut world = World::new();
+        world.apply(&joined(7, 2));
+        world.apply(&Packet::AddPlayer(add_player(7, "Swap", 0, 1)));
+        world.apply(&Packet::Respawn(Respawn {
+            player_id: 7,
+            seed: 0,
+            pos: Vec3::default(),
+            primary_rounds: 18,
+            primary_store: 240,
+            secondary_rounds: 15,
+            secondary_store: 60,
+            grenades: 0,
+        }));
+        world.request_local_swap(1);
+        assert_eq!(world.local().unwrap().active_slot, 0);
+
+        // First ack still describes the old slot (primary 8/240).
+        world.apply(&Packet::SyncMe(SyncMe {
+            player_id: 7,
+            local_state_idx: 3,
+            server_state_idx: 20,
+            pos: Vec3::default(),
+            climbing: false,
+            rounds: 8,
+            store: 240,
+        }));
+        assert_eq!(world.local().unwrap().active_slot, 0);
+        assert_eq!(
+            world.local().unwrap().ammo[0],
+            Ammo {
+                rounds: 8,
+                store: 240
+            }
+        );
+
+        // Second ack describes the new slot (secondary 12/60).
+        world.apply(&Packet::SyncMe(SyncMe {
+            player_id: 7,
+            local_state_idx: 6,
+            server_state_idx: 30,
+            pos: Vec3::default(),
+            climbing: false,
+            rounds: 12,
+            store: 60,
+        }));
+        let local = world.local().unwrap();
+        assert_eq!(local.active_slot, 1);
+        assert_eq!(
+            local.ammo[0],
+            Ammo {
+                rounds: 8,
+                store: 240
+            }
+        );
+        assert_eq!(
+            local.ammo[1],
+            Ammo {
+                rounds: 12,
+                store: 60
+            }
+        );
     }
 
     #[test]

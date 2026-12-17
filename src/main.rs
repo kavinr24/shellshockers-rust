@@ -6,8 +6,11 @@
 mod buffer;
 mod control;
 mod game;
+mod input;
 mod matchmaker;
+mod prediction;
 mod protocol;
+mod script;
 mod session;
 mod world;
 
@@ -34,6 +37,9 @@ OPTIONS:
   --move               Hold forward (W) while alive (implies --control)
   --yaw <radians>      View yaw for control packets (default: 0)
   --pitch <radians>    View pitch for control packets (default: 0)
+  --script <commands>  Timed live action script (implies --control), e.g.
+                       wait 1; respawn; wait 1; yaw 0.5; hold w 1; fire 0.5; reload
+  --keepalive <secs>   Also send keepAlive every n seconds (optional)
   --hide-badge         Set the hide-badge flag in joinGame
   --dump-state <path>  Write the final world model JSON snapshot to this path
   --list-regions       Only fetch and ping regions, then exit
@@ -58,6 +64,8 @@ struct Args {
     move_forward: bool,
     yaw: f64,
     pitch: f64,
+    script: Option<String>,
+    keepalive_seconds: Option<u64>,
 }
 
 impl Default for Args {
@@ -77,6 +85,8 @@ impl Default for Args {
             move_forward: false,
             yaw: 0.0,
             pitch: 0.0,
+            script: None,
+            keepalive_seconds: None,
         }
     }
 }
@@ -128,6 +138,19 @@ fn parse_args() -> Result<Args> {
                 parsed.pitch = next_value(&mut args, &arg)?
                     .parse()
                     .context("--pitch must be a number in radians")?
+            }
+            "--script" => {
+                parsed.script = Some(next_value(&mut args, &arg)?);
+                parsed.control = true;
+            }
+            "--keepalive" => {
+                let secs: u64 = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--keepalive must be a positive integer number of seconds")?;
+                if secs == 0 {
+                    bail!("--keepalive must be at least 1 second");
+                }
+                parsed.keepalive_seconds = Some(secs);
             }
             "--hide-badge" => parsed.hide_badge = true,
             "--dump-state" => parsed.dump_state = Some(PathBuf::from(next_value(&mut args, &arg)?)),
@@ -214,6 +237,8 @@ async fn run(args: Args) -> Result<()> {
         yaw: args.yaw,
         pitch: args.pitch,
         dump_state: args.dump_state,
+        script: args.script,
+        keepalive: args.keepalive_seconds.map(Duration::from_secs),
     };
     let stats = game::run_game(&found, &session, opts).await?;
     println!(

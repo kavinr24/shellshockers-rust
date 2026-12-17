@@ -273,8 +273,6 @@ pub struct MetaGameState {
     pub spatula_pos: Vec3,
     pub controlled_by: u8,
     pub controlled_by_team: u8,
-    /// Live 1.2 Spatula-only trailing byte (usage not confirmed yet).
-    pub extra: u8,
     /// King of the Coop capture state, present only in KOTC games.
     pub kotc: Option<KotcState>,
 }
@@ -811,7 +809,6 @@ fn parse_meta_game_state(r: &mut Reader, game_mode: Option<u8>) -> Result<Packet
             spatula_pos: Vec3::default(),
             controlled_by: 0,
             controlled_by_team: 0,
-            extra: 0,
             kotc: None,
         })),
         // Teams: two u16 team scores.
@@ -821,24 +818,22 @@ fn parse_meta_game_state(r: &mut Reader, game_mode: Option<u8>) -> Result<Packet
             spatula_pos: Vec3::default(),
             controlled_by: 0,
             controlled_by_team: 0,
-            extra: 0,
             kotc: None,
         })),
-        // Spatula (2): live 1.2 sends one extra trailing byte that older clients do not consume.
+        // Spatula (2): team scores + spatula position + carrier ids (12 payload bytes).
+        // Live frames are 13 or 14 bytes total: some have a following 0x2f packet.
         Some(2) => {
             let team1 = r.u16()?;
             let team2 = r.u16()?;
             let spatula_pos = parse_vec3(r)?;
             let controlled_by = r.u8()?;
             let controlled_by_team = r.u8()?;
-            let extra = r.u8()?;
             Ok(Packet::MetaGameState(MetaGameState {
                 team1,
                 team2,
                 spatula_pos,
                 controlled_by,
                 controlled_by_team,
-                extra,
                 kotc: None,
             }))
         }
@@ -857,7 +852,6 @@ fn parse_meta_game_state(r: &mut Reader, game_mode: Option<u8>) -> Result<Packet
                 spatula_pos: Vec3::default(),
                 controlled_by: 0,
                 controlled_by_team: 0,
-                extra: 0,
                 kotc: Some(kotc),
             }))
         }
@@ -1123,8 +1117,10 @@ mod tests {
         let mut decoder = Decoder::new();
         let joined = decoder.decode_frame(&hex("13 0e 02 02 40 12 00 00 00"));
         assert!(joined.error.is_none());
+        // 12-byte Spatula payload followed by a lone 0x2f (clientReady) byte.
         let out = decoder.decode_frame(&hex("35 02 00 02 00 0c 01 fe 04 bb 05 ff ff 2f"));
         assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.packets.len(), 2);
         match &out.packets[0] {
             Packet::MetaGameState(m) => {
                 assert_eq!(m.team1, 2);
@@ -1132,8 +1128,22 @@ mod tests {
                 assert!((m.spatula_pos.x - 1.046875).abs() < 0.001);
                 assert_eq!(m.controlled_by, 255);
                 assert_eq!(m.controlled_by_team, 255);
-                assert_eq!(m.extra, 0x2f);
                 assert!(m.kotc.is_none());
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        assert!(matches!(out.packets[1], Packet::ClientReady));
+
+        // Live 1.2 also sends the same payload without the trailing 0x2f byte.
+        let out = decoder.decode_frame(&hex("35 03 00 00 00 2e 09 00 02 6e 09 01 02"));
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.packets.len(), 1);
+        match &out.packets[0] {
+            Packet::MetaGameState(m) => {
+                assert_eq!(m.team1, 3);
+                assert_eq!(m.team2, 0);
+                assert_eq!(m.controlled_by, 1);
+                assert_eq!(m.controlled_by_team, 2);
             }
             other => panic!("unexpected packet: {other:?}"),
         }

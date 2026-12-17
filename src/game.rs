@@ -2,8 +2,11 @@
 
 use crate::buffer::Writer;
 use crate::control::{self, KEY_FORWARD, OutgoingSample};
+use crate::input::{ImmediateAction, PlayerInput};
 use crate::matchmaker::{GameFound, connect};
+use crate::prediction::LocalPredictor;
 use crate::protocol::{CommCode, Decoder, Packet};
+use crate::script::ScriptRunner;
 use crate::session::Session;
 use crate::world::World;
 use anyhow::{Context, Result};
@@ -25,6 +28,10 @@ pub struct GameRunOptions {
     pub yaw: f64,
     pub pitch: f64,
     pub dump_state: Option<PathBuf>,
+    /// Timed input script; implies manual respawn control.
+    pub script: Option<String>,
+    /// Optional keepAlive send interval.
+    pub keepalive: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -46,8 +53,40 @@ pub struct GameStats {
     pub reloads: u64,
     pub pings: u64,
     pub sync_sent: u64,
+    pub actions_sent: u64,
+    pub keepalives_sent: u64,
+    pub prediction_snaps: u64,
+    pub last_prediction_error: f32,
     pub decode_errors: u64,
     pub last_rtt_ms: Option<u128>,
+}
+
+/// Build the wire frame and a short log label for a queued action.
+pub fn action_frame(action: &ImmediateAction) -> (Vec<u8>, String) {
+    match action {
+        ImmediateAction::Respawn => (
+            control::build_request_respawn(),
+            "requestRespawn".to_string(),
+        ),
+        ImmediateAction::SwapWeapon(idx) => (
+            control::build_swap_weapon(*idx),
+            format!("swapWeapon({idx})"),
+        ),
+        ImmediateAction::Reload => (control::build_reload(), "reload".to_string()),
+        ImmediateAction::ThrowGrenade(power) => (
+            control::build_throw_grenade(*power),
+            format!("throwGrenade(power={power:.2})"),
+        ),
+        ImmediateAction::Melee => (control::build_melee(), "melee".to_string()),
+        ImmediateAction::Chat(text) => (control::build_chat(text), format!("chat({text:?})")),
+        ImmediateAction::SwitchTeam => (control::build_switch_team(), "switchTeam".to_string()),
+        ImmediateAction::Pause => (control::build_pause(), "pause".to_string()),
+        ImmediateAction::ChangeCharacter(idx) => (
+            control::build_change_character(*idx),
+            format!("changeCharacter({idx})"),
+        ),
+        ImmediateAction::KeepAlive => (control::build_keep_alive(), "keepAlive".to_string()),
+    }
 }
 
 pub fn game_url(found: &GameFound) -> String {
@@ -93,6 +132,23 @@ pub async fn run_game(
     let mut decoder = Decoder::new();
     let mut world = World::new();
     let mut stats = GameStats::default();
+    let mut script = opts
+        .script
+        .as_deref()
+        .map(ScriptRunner::parse)
+        .transpose()?;
+    let manual_respawn = script.is_some();
+    if let Some(runner) = &script {
+        println!(
+            "[game] loaded input script with {} steps",
+            runner.remaining_steps()
+        );
+    }
+    let mut input = PlayerInput::new(opts.yaw, opts.pitch);
+    if opts.move_forward && script.is_none() {
+        input.set_key(KEY_FORWARD, true);
+    }
+    let mut predictor = LocalPredictor::default();
     let mut players: HashMap<u8, String> = HashMap::new();
     let mut warned_codes: HashSet<u8> = HashSet::new();
     let mut join_sent = false;
@@ -114,6 +170,10 @@ pub async fn run_game(
     let mut sync_tick = tokio::time::interval(Duration::from_nanos(33_333_333));
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     sync_tick.tick().await; // consume the immediate first tick
+    let mut keepalive_tick =
+        tokio::time::interval(opts.keepalive.unwrap_or(Duration::from_secs(15)));
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_tick.tick().await; // consume the immediate first tick
     let sleep = tokio::time::sleep(opts.duration);
     tokio::pin!(sleep);
 
@@ -124,28 +184,68 @@ pub async fn run_game(
                 let _ = ws.close(None).await;
                 break;
             }
-            _ = sync_tick.tick(), if opts.control && joined && alive && coords_key.is_some() => {
-                let key = coords_key.expect("checked by guard");
-                let keys = if opts.move_forward { KEY_FORWARD } else { 0 };
-                let coords = control::encode_view(opts.yaw, opts.pitch, key);
-                pending_samples.push(OutgoingSample { keys, shots: 0, coords });
-                if pending_samples.len() == 3 {
-                    let samples = [
-                        pending_samples[0].clone(),
-                        pending_samples[1].clone(),
-                        pending_samples[2].clone(),
-                    ];
-                    let frame = control::build_sync_me(
-                        last_server_state_idx,
-                        local_state_idx,
-                        &samples,
-                    );
+            _ = sync_tick.tick(), if opts.control && joined => {
+                if let Some(runner) = script.as_mut() {
+                    runner.update(Instant::now(), &mut input);
+                }
+                for action in input.take_actions() {
+                    let (frame, label) = action_frame(&action);
                     ws.send(Message::Binary(frame.into()))
                         .await
-                        .context("failed to send syncMe")?;
-                    stats.sync_sent += 1;
-                    local_state_idx = local_state_idx.wrapping_add(3);
-                    pending_samples.clear();
+                        .with_context(|| format!("failed to send {label}"))?;
+                    stats.actions_sent += 1;
+                    if matches!(action, ImmediateAction::Respawn) {
+                        last_respawn_request = Some(Instant::now());
+                    }
+                    // The server does not echo our own swapWeapon to us; update the
+                    // local row so the next syncMe ack writes the active slot's ammo.
+                    match action {
+                        ImmediateAction::SwapWeapon(idx) => {
+                            world.request_local_swap(idx);
+                        }
+                        ImmediateAction::ChangeCharacter(idx) => {
+                            world.pending_swap = None;
+                            if let Some(local) = world.local_mut() {
+                                local.active_slot = 0;
+                                local.class_idx = idx;
+                            }
+                        }
+                        _ => {}
+                    }
+                    println!("[game] action: sent {label}");
+                }
+                if alive {
+                    if let Some(key) = coords_key {
+                        predictor.step(1.0 / 30.0, input.yaw as f32, input.keys());
+                        pending_samples.push(input.outgoing_sample(key));
+                        if pending_samples.len() == 3 {
+                            let samples = [
+                                pending_samples[0].clone(),
+                                pending_samples[1].clone(),
+                                pending_samples[2].clone(),
+                            ];
+                            let frame = control::build_sync_me(
+                                last_server_state_idx,
+                                local_state_idx,
+                                &samples,
+                            );
+                            ws.send(Message::Binary(frame.into()))
+                                .await
+                                .context("failed to send syncMe")?;
+                            stats.sync_sent += 1;
+                            local_state_idx = local_state_idx.wrapping_add(3);
+                            pending_samples.clear();
+                        }
+                    }
+                }
+            }
+            _ = keepalive_tick.tick(), if joined && opts.keepalive.is_some() => {
+                ws.send(Message::Binary(control::build_keep_alive().into()))
+                    .await
+                    .context("failed to send keepAlive")?;
+                stats.keepalives_sent += 1;
+                if stats.keepalives_sent <= 3 {
+                    println!("[game] sent keepAlive #{}", stats.keepalives_sent);
                 }
             }
             _ = tick.tick(), if joined => {
@@ -154,6 +254,7 @@ pub async fn run_game(
                     .context("failed to send ping")?;
                 ping_sent_at = Some(Instant::now());
                 if opts.control
+                    && !manual_respawn
                     && !alive
                     && last_respawn_request
                         .map_or(true, |t| t.elapsed() >= Duration::from_millis(950))
@@ -219,14 +320,21 @@ pub async fn run_game(
                                     tick.reset();
                                     println!("[game] joined; sent clientReady + eventModifier; starting 1s ping loop");
                                     if opts.control {
-                                        ws.send(Message::Binary(control::build_request_respawn().into()))
-                                            .await
-                                            .context("failed to send requestRespawn")?;
-                                        last_respawn_request = Some(Instant::now());
-                                        println!(
-                                            "[game] control: enabled as player #{}; sent requestRespawn (yaw={:.2}, pitch={:.2}, move={})",
-                                            g.player_id, opts.yaw, opts.pitch, opts.move_forward
-                                        );
+                                        if manual_respawn {
+                                            println!(
+                                                "[game] control: enabled as player #{}; waiting for script/player respawn",
+                                                g.player_id
+                                            );
+                                        } else {
+                                            ws.send(Message::Binary(control::build_request_respawn().into()))
+                                                .await
+                                                .context("failed to send requestRespawn")?;
+                                            last_respawn_request = Some(Instant::now());
+                                            println!(
+                                                "[game] control: enabled as player #{}; sent requestRespawn (yaw={:.2}, pitch={:.2}, move={})",
+                                                g.player_id, opts.yaw, opts.pitch, opts.move_forward
+                                            );
+                                        }
                                     }
                                 }
                                 Packet::AddPlayer(p) => {
@@ -340,11 +448,14 @@ pub async fn run_game(
                                 Packet::SyncMe(s) => {
                                     if opts.control {
                                         last_server_state_idx = s.server_state_idx;
+                                        predictor.reconcile(s.pos, false);
+                                        stats.last_prediction_error = predictor.last_error;
+                                        stats.prediction_snaps = predictor.snaps;
                                         ack_logs += 1;
                                         if ack_logs <= 3 || ack_logs % 10 == 0 {
                                             println!(
-                                                "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{}",
-                                                s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store
+                                                "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{} predErr={:.2}",
+                                                s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store, predictor.last_error
                                             );
                                         }
                                     } else {
@@ -364,7 +475,11 @@ pub async fn run_game(
                                         alive = false;
                                         pending_samples.clear();
                                         if opts.control {
-                                            println!("[game] control: local player died; respawn retry active");
+                                            if manual_respawn {
+                                                println!("[game] control: local player died; waiting for manual/script respawn");
+                                            } else {
+                                                println!("[game] control: local player died; respawn retry active");
+                                            }
                                         }
                                     }
                                 }
@@ -386,6 +501,7 @@ pub async fn run_game(
                                         local_state_idx = 0;
                                         last_server_state_idx = 0;
                                         pending_samples.clear();
+                                        predictor.reset(r.pos);
                                         self_sync_logs = 0;
                                         ack_logs = 0;
                                         if opts.control {
@@ -408,9 +524,9 @@ pub async fn run_game(
                                         );
                                     } else {
                                         println!(
-                                            "[game] metaGameState: team1={} team2={} spatula=({:.2},{:.2},{:.2}) controlled_by={} team={} extra={}",
+                                            "[game] metaGameState: team1={} team2={} spatula=({:.2},{:.2},{:.2}) controlled_by={} team={}",
                                             m.team1, m.team2, m.spatula_pos.x, m.spatula_pos.y, m.spatula_pos.z,
-                                            m.controlled_by, m.controlled_by_team, m.extra
+                                            m.controlled_by, m.controlled_by_team
                                         );
                                     }
                                 }
@@ -527,13 +643,15 @@ pub async fn run_game(
     }
 
     println!(
-        "[game] summary: frames={} bytes={} packets={} players_seen={} syncThem={} syncSent={} fire={} hits={} deaths={} respawns={} chat={} spawnItems={} collects={} explosions={} reloads={} pings={} decodeErrors={} lastRttMs={:?}",
+        "[game] summary: frames={} bytes={} packets={} players_seen={} syncThem={} syncSent={} actions={} keepAlives={} fire={} hits={} deaths={} respawns={} chat={} spawnItems={} collects={} explosions={} reloads={} pings={} predSnaps={} predErr={:.2} decodeErrors={} lastRttMs={:?}",
         stats.frames_received,
         stats.bytes_received,
         stats.packets_decoded,
         stats.players_seen,
         stats.sync_them,
         stats.sync_sent,
+        stats.actions_sent,
+        stats.keepalives_sent,
         stats.fire,
         stats.hits,
         stats.deaths,
@@ -544,6 +662,8 @@ pub async fn run_game(
         stats.explosions,
         stats.reloads,
         stats.pings,
+        stats.prediction_snaps,
+        stats.last_prediction_error,
         stats.decode_errors,
         stats.last_rtt_ms
     );
@@ -623,5 +743,23 @@ mod tests {
         assert_eq!(r.string().unwrap(), "0b64e045-2eb9-4459-a2e3-6ae284fb83d4");
         assert_eq!(r.string().unwrap(), "firebase-id");
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn action_frames_have_live_wire_bytes_and_labels() {
+        assert_eq!(action_frame(&ImmediateAction::Respawn).0, vec![48]);
+        assert_eq!(action_frame(&ImmediateAction::SwapWeapon(1)).0, vec![0, 1]);
+        assert_eq!(action_frame(&ImmediateAction::Reload).0, vec![43]);
+        assert_eq!(
+            action_frame(&ImmediateAction::ThrowGrenade(0.0)).0,
+            vec![25, 0, 0]
+        );
+        assert_eq!(action_frame(&ImmediateAction::Melee).0, vec![24]);
+        assert_eq!(action_frame(&ImmediateAction::KeepAlive).0, vec![56]);
+        assert!(
+            action_frame(&ImmediateAction::Chat("gg".into()))
+                .1
+                .contains("chat")
+        );
     }
 }
