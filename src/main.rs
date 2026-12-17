@@ -1,0 +1,207 @@
+//! Headless Shell Shockers Rust client (milestone 1).
+//!
+//! Flow: saved guest session -> matchmaker region list + ping -> findGame ->
+//! game server joinGame handshake -> decode and log live packets.
+
+mod buffer;
+mod game;
+mod matchmaker;
+mod protocol;
+mod session;
+
+use anyhow::{Context, Result, bail};
+use session::Session;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const USAGE: &str = "\
+shellshockers-rs - headless Shell Shockers network client
+
+USAGE:
+  shellshockers-rs [options]
+
+OPTIONS:
+  --session <path>     Guest session JSON (default: analysis/session.json)
+  --region <id>        Region id, e.g. uswest (default: lowest measured ping)
+  --game-type <0-3>    0 FFA, 1 Teams, 2 Spatula, 3 KOTC (default: 2)
+  --play-type <0-2>    0 join public, 1 create private, 2 join private (default: 0)
+  --name <name>        Player name (default: RustyEgg<id mod 1000>)
+  --class <0-6>        Loadout/class index (default: 0)
+  --seconds <n>        How long to stay in the game (default: 20)
+  --hide-badge         Set the hide-badge flag in joinGame
+  --list-regions       Only fetch and ping regions, then exit
+  -h, --help           Show this help
+
+GET A SESSION:
+  python tools/get_session.py --out analysis/session.json
+";
+
+struct Args {
+    session: PathBuf,
+    region: Option<String>,
+    game_type: u8,
+    play_type: u8,
+    name: Option<String>,
+    class_idx: u8,
+    seconds: u64,
+    hide_badge: bool,
+    list_regions: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            session: PathBuf::from("analysis/session.json"),
+            region: None,
+            game_type: 2,
+            play_type: 0,
+            name: None,
+            class_idx: 0,
+            seconds: 20,
+            hide_badge: false,
+            list_regions: false,
+        }
+    }
+}
+
+fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String> {
+    args.next()
+        .with_context(|| format!("missing value for {flag}"))
+}
+
+fn parse_args() -> Result<Args> {
+    let mut parsed = Args::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--session" => parsed.session = PathBuf::from(next_value(&mut args, &arg)?),
+            "--region" => parsed.region = Some(next_value(&mut args, &arg)?),
+            "--game-type" => {
+                parsed.game_type = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--game-type must be 0..3")?
+            }
+            "--play-type" => {
+                parsed.play_type = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--play-type must be 0..2")?
+            }
+            "--name" => parsed.name = Some(next_value(&mut args, &arg)?),
+            "--class" => {
+                parsed.class_idx = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--class must be a number 0..6")?
+            }
+            "--seconds" => {
+                parsed.seconds = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--seconds must be a non-negative integer")?
+            }
+            "--hide-badge" => parsed.hide_badge = true,
+            "--list-regions" | "--regions-only" => parsed.list_regions = true,
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument {other:?} (try --help)"),
+        }
+    }
+    if parsed.game_type > 3 {
+        bail!("--game-type must be 0..3");
+    }
+    if parsed.play_type > 2 {
+        bail!("--play-type must be 0..2");
+    }
+    if parsed.class_idx > 6 {
+        bail!("--class must be 0..6");
+    }
+    Ok(parsed)
+}
+
+fn default_name(session: &Session) -> String {
+    format!("RustyEgg{:03}", session.id.unwrap_or(0) % 1000)
+}
+
+async fn run(args: Args) -> Result<()> {
+    println!("[match] fetching regions from matchmaker...");
+    let mut regions = matchmaker::fetch_regions().await?;
+    println!("[match] probing {} regions...", regions.len());
+    matchmaker::probe_regions(&mut regions).await;
+    matchmaker::print_regions(&regions);
+
+    if args.list_regions {
+        return Ok(());
+    }
+
+    let session = Session::load(&args.session)?;
+    println!(
+        "[main] loaded session {} from {} (savedAt={})",
+        session.short_id(),
+        args.session.display(),
+        session
+            .saved_at
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    );
+
+    let chosen = matchmaker::choose_region(&regions, args.region.as_deref())?;
+    println!(
+        "[main] selected region {} (ping={})",
+        chosen.id,
+        chosen
+            .ping_ms
+            .map(|ms| format!("{ms} ms"))
+            .unwrap_or_else(|| "n/a".to_string())
+    );
+
+    println!(
+        "[match] findGame region={} playType={} gameType={} ...",
+        chosen.id, args.play_type, args.game_type
+    );
+    let found = matchmaker::find_game(
+        &session.session_id,
+        &chosen.id,
+        args.play_type,
+        args.game_type,
+    )
+    .await?;
+    println!(
+        "[match] gameFound: region={} subdomain={} id={} uuid={} private={} noobLobby={}",
+        found.region, found.subdomain, found.id, found.uuid, found.private, found.noob_lobby
+    );
+
+    let player_name = args.name.unwrap_or_else(|| default_name(&session));
+    let opts = game::GameRunOptions {
+        player_name,
+        class_idx: args.class_idx,
+        hide_badge: args.hide_badge,
+        duration: Duration::from_secs(args.seconds),
+    };
+    let stats = game::run_game(&found, &session, opts).await?;
+    println!(
+        "[main] finished: decoded {} packets from {} frames ({} decode errors)",
+        stats.packets_decoded, stats.frames_received, stats.decode_errors
+    );
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() {
+    // tokio-tungstenite enables rustls without choosing a crypto provider.
+    // ring is deprecated in rustls for lacking post-quantum support, but it builds
+    // without extra native tooling on Windows, so keep it for now.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(args).await {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
