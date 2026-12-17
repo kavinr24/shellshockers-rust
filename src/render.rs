@@ -75,8 +75,17 @@ impl Camera {
     }
 
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        self.view_proj_fov(aspect, FOV_Y)
+    }
+
+    pub fn view_proj_fov(&self, aspect: f32, fov_y_deg: f32) -> Mat4 {
         let view = Mat4::look_to_rh(self.pos, self.forward(), Vec3::Y);
-        let proj = Mat4::perspective_rh(FOV_Y.to_radians(), aspect.max(0.01), NEAR, FAR);
+        let proj = Mat4::perspective_rh(
+            fov_y_deg.clamp(5.0, 120.0).to_radians(),
+            aspect.max(0.01),
+            NEAR,
+            FAR,
+        );
         proj * view
     }
 }
@@ -559,7 +568,7 @@ impl RenderCore {
         self.depth_size = size;
     }
 
-    fn write_globals(&self, camera: &Camera, aspect: f32) {
+    fn write_globals(&self, camera: &Camera, aspect: f32, fov_y_deg: f32) {
         let l = self.lighting;
         let len = (l.sun_dir[0] * l.sun_dir[0]
             + l.sun_dir[1] * l.sun_dir[1]
@@ -575,7 +584,7 @@ impl RenderCore {
         ];
         let sun_strength = l.direct.max(0.1) * l.diffuse.max(0.1);
         let g = Globals {
-            view_proj: camera.view_proj(aspect).to_cols_array_2d(),
+            view_proj: camera.view_proj_fov(aspect, fov_y_deg).to_cols_array_2d(),
             camera_pos: [camera.pos.x, camera.pos.y, camera.pos.z, 1.0],
             sun_dir: [sun[0], sun[1], sun[2], 0.0],
             sun_color: [
@@ -602,7 +611,30 @@ impl RenderCore {
         dynamic_indices: &[u32],
         overlay: &[OverlayVertex],
     ) {
-        self.write_globals(camera, aspect);
+        self.render_scene_fov(
+            view,
+            camera,
+            aspect,
+            FOV_Y,
+            dynamic_vertices,
+            dynamic_indices,
+            overlay,
+        );
+    }
+
+    /// Draw a frame with a custom vertical field of view (used for scope zoom).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_scene_fov(
+        &self,
+        view: &wgpu::TextureView,
+        camera: &Camera,
+        aspect: f32,
+        fov_y_deg: f32,
+        dynamic_vertices: &[MeshVertex],
+        dynamic_indices: &[u32],
+        overlay: &[OverlayVertex],
+    ) {
+        self.write_globals(camera, aspect, fov_y_deg);
         let mut dyn_index_count = 0u32;
         if !dynamic_vertices.is_empty()
             && !dynamic_indices.is_empty()

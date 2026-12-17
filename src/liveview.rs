@@ -15,7 +15,7 @@ use crate::render::{self, Camera, OverlayVertex, RenderCore, SceneData};
 use crate::world::{game_mode_name, Player, World};
 use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3, Vec4};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -235,6 +235,7 @@ fn append_viewmodel(
     recoil: f32,
     bob_x: f32,
     bob_y: f32,
+    muzzle: bool,
 ) {
     let forward = camera.forward();
     let right = camera.right_flat();
@@ -272,6 +273,14 @@ fn append_viewmodel(
     add(0.285, -0.40, 0.46, 0.13, 0.16, 0.18, purple);
     add(0.26, -0.34, 0.82, 0.19, 0.13, 0.20, hand);
     add(0.26, -0.37, 0.42, 0.16, 0.15, 0.18, hand);
+    if muzzle {
+        let hot = [1.0, 0.88, 0.30, 1.0];
+        let flame = [1.0, 0.52, 0.08, 1.0];
+        add(0.30, -0.18, 1.32, 0.13, 0.13, 0.12, hot);
+        add(0.30, -0.18, 1.36, 0.28, 0.045, 0.07, flame);
+        add(0.30, -0.18, 1.36, 0.045, 0.28, 0.07, flame);
+        add(0.30, -0.18, 1.27, 0.065, 0.065, 0.22, hot);
+    }
 }
 
 // ---- 2D HUD overlay -------------------------------------------------------
@@ -463,6 +472,16 @@ struct LiveWindow {
     was_alive: bool,
     chat_active: bool,
     chat_text: String,
+    remote_pos: HashMap<u8, Vec3>,
+    last_shots_seen: u32,
+    muzzle_flash_until: f32,
+    shot_kick: f32,
+    last_hp: u8,
+    last_shield: u8,
+    last_vitals_ready: bool,
+    damage_flash_until: f32,
+    reload_until: f32,
+    frame_dt: f32,
     last_frame: Instant,
     time: f32,
     fps: f32,
@@ -536,6 +555,16 @@ impl LiveWindow {
             was_alive: false,
             chat_active: false,
             chat_text: String::new(),
+            remote_pos: HashMap::new(),
+            last_shots_seen: 0,
+            muzzle_flash_until: 0.0,
+            shot_kick: 0.0,
+            last_hp: 0,
+            last_shield: 0,
+            last_vitals_ready: false,
+            damage_flash_until: 0.0,
+            reload_until: 0.0,
+            frame_dt: 1.0 / 60.0,
             last_frame: Instant::now(),
             time: 0.0,
             fps: 60.0,
@@ -637,6 +666,8 @@ impl LiveWindow {
 
     fn update(&mut self, dt: f32) {
         self.time += dt;
+        self.frame_dt = dt;
+        self.shot_kick = (self.shot_kick - dt * 9.0).max(0.0);
         self.sync_input();
         if dt > 0.0 {
             let instant_fps = 1.0 / dt;
@@ -693,7 +724,12 @@ impl LiveWindow {
         vertices: &mut Vec<MeshVertex>,
         indices: &mut Vec<u32>,
     ) {
-        if snap.joined && snap.alive && self.scene_loaded {
+        let scoped = self.keys.contains(&KeyCode::KeyV)
+            && snap.joined
+            && snap.alive
+            && self.captured
+            && !self.chat_active;
+        if snap.joined && snap.alive && self.scene_loaded && !scoped {
             let firing = self.mouse_fire || self.keys.contains(&KeyCode::KeyJ);
             let moving = self.keys.iter().any(|code| {
                 matches!(
@@ -705,7 +741,8 @@ impl LiveWindow {
                 0.022 + (self.time * 42.0).sin().abs() * 0.010
             } else {
                 0.0
-            };
+            } + self.shot_kick * 0.045;
+            let muzzle = self.time < self.muzzle_flash_until;
             let (bob_x, bob_y) = if moving {
                 let t = self.time * 10.0;
                 (t.sin() * 0.012, (t * 2.0).sin().abs() * 0.010)
@@ -723,6 +760,7 @@ impl LiveWindow {
                 recoil,
                 bob_x,
                 bob_y,
+                muzzle,
             );
         }
         for (id, player) in &snap.world.players {
@@ -790,9 +828,9 @@ impl LiveWindow {
                 vertices,
                 indices,
                 &self.cube,
-                origin + dir * 0.4,
+                origin + dir * 1.4,
                 origin + dir * 30.0,
-                0.015,
+                0.006,
                 [1.0, 0.72, 0.20, 1.0],
             );
         }
@@ -861,6 +899,56 @@ impl LiveWindow {
         let local = snap.world.local();
         let scoreboard_open =
             self.keys.contains(&KeyCode::Tab) && snap.joined && !self.chat_active;
+        let scoped = self.keys.contains(&KeyCode::KeyV)
+            && snap.joined
+            && snap.alive
+            && self.captured
+            && !self.chat_active;
+
+        // Red damage flash when HP or shield drops.
+        let damage_flash = ((self.damage_flash_until - self.time) / 0.35).clamp(0.0, 1.0);
+        if damage_flash > 0.0 {
+            overlay.rect(
+                0.0,
+                0.0,
+                width,
+                height,
+                [1.0, 0.08, 0.04, 0.30 * damage_flash],
+            );
+        }
+
+        // Scope mask and reticle while holding V.
+        if scoped {
+            let lens_h = height * 0.80;
+            let lens_w = (lens_h * 1.25).min(width * 0.94);
+            let lx = cx - lens_w * 0.5;
+            let ly = cy - lens_h * 0.5;
+            let rx = lx + lens_w;
+            let by = ly + lens_h;
+            let mask = [0.012, 0.016, 0.02, 0.97];
+            overlay.rect(0.0, 0.0, lx, height, mask);
+            overlay.rect(rx, 0.0, width - rx, height, mask);
+            overlay.rect(lx, 0.0, lens_w, ly, mask);
+            overlay.rect(lx, by, lens_w, height - by, mask);
+            overlay.outline(lx, ly, lens_w, lens_h, 2.0 * u, [0.04, 0.05, 0.06, 1.0]);
+            let line = [0.02, 0.03, 0.025, 0.92];
+            let gap = 20.0 * u;
+            let th = 1.5 * u;
+            overlay.rect(lx, cy - th * 0.5, cx - gap - lx, th, line);
+            overlay.rect(cx + gap, cy - th * 0.5, rx - cx - gap, th, line);
+            overlay.rect(cx - th * 0.5, ly, th, cy - gap - ly, line);
+            overlay.rect(cx - th * 0.5, cy + gap, th, by - cy - gap, line);
+            // Range ticks on the lower vertical line.
+            for step in 1..=4 {
+                let ty = cy + gap + step as f32 * 26.0 * u;
+                if ty < by - 10.0 * u {
+                    let tw = (10.0 - step as f32 * 1.5) * u;
+                    overlay.rect(cx - tw, ty, tw * 2.0, 1.5 * u, line);
+                }
+            }
+            let dot = [1.0, 0.2, 0.12, 0.95];
+            overlay.rect(cx - 2.0 * u, cy - 2.0 * u, 4.0 * u, 4.0 * u, dot);
+        }
 
         // Name tags for remote players.
         if self.scene_loaded {
@@ -899,7 +987,7 @@ impl LiveWindow {
         }
 
         // Crosshair.
-        if snap.joined && snap.alive && self.scene_loaded && !self.chat_active {
+        if snap.joined && snap.alive && self.scene_loaded && !self.chat_active && !scoped {
             let gap = 5.0 * u;
             let len = 8.0 * u;
             let th = 2.0 * u;
@@ -1015,6 +1103,15 @@ impl LiveWindow {
             let ammo = player.active_ammo();
             let ammo_text = format!("{} / {}", ammo.rounds, ammo.store);
             overlay.text_right(&ammo_text, width - 24.0 * u, height - 74.0 * u, fs * 1.9, yellow);
+            if self.time < self.reload_until {
+                overlay.text_right(
+                    "RELOADING...",
+                    width - 24.0 * u,
+                    height - 94.0 * u,
+                    fs * 0.95,
+                    [1.0, 0.72, 0.25, 0.95],
+                );
+            }
             let weapon_line = format!(
                 "{}  |  GRENADES {}  |  SLOT {}",
                 player.active_weapon_name().to_ascii_uppercase(),
@@ -1214,7 +1311,58 @@ impl LiveWindow {
 
     fn draw(&mut self) {
         self.ensure_scene();
-        let snap = Snapshot::take(&self.live);
+        let mut snap = Snapshot::take(&self.live);
+
+        // Muzzle flash, recoil kick and damage flash from snapshot changes.
+        if snap.joined && snap.alive {
+            if snap.world.local_shots_seen > self.last_shots_seen {
+                self.muzzle_flash_until = self.time + 0.065;
+                self.shot_kick = 1.0;
+            }
+            self.last_shots_seen = snap.world.local_shots_seen;
+            if let Some(local) = snap.world.local() {
+                if self.last_vitals_ready
+                    && (local.hp < self.last_hp || local.shield < self.last_shield)
+                {
+                    self.damage_flash_until = self.time + 0.35;
+                }
+                self.last_hp = local.hp;
+                self.last_shield = local.shield;
+                self.last_vitals_ready = true;
+            }
+        } else {
+            self.last_shots_seen = snap.world.local_shots_seen;
+            self.last_vitals_ready = false;
+        }
+
+        // Smooth remote player positions between server sync updates.
+        let dt = self.frame_dt.clamp(1.0 / 240.0, 0.1);
+        let alpha = 1.0 - (-14.0 * dt).exp();
+        self.remote_pos.retain(|id, _| {
+            snap.world
+                .players
+                .get(id)
+                .is_some_and(|p| p.alive && p.playing)
+        });
+        for (id, player) in snap.world.players.iter_mut() {
+            if Some(*id) == snap.my_id || !player.alive || !player.playing {
+                continue;
+            }
+            let target = net_vec(player.pos);
+            let entry = self.remote_pos.entry(*id).or_insert(target);
+            let diff = target - *entry;
+            if diff.length() > 5.0 {
+                *entry = target;
+            } else {
+                *entry += diff * alpha;
+            }
+            player.pos = NetVec3 {
+                x: entry.x,
+                y: entry.y,
+                z: entry.z,
+            };
+        }
+
         if !self.view_initialized
             && self.scene_loaded
             && snap.joined
@@ -1306,10 +1454,17 @@ impl LiveWindow {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        self.core.render_scene(
+        let scoped = self.keys.contains(&KeyCode::KeyV)
+            && snap.joined
+            && snap.alive
+            && self.captured
+            && !self.chat_active;
+        let fov = if scoped { 35.0 } else { 70.0 };
+        self.core.render_scene_fov(
             &view,
             &camera,
             aspect,
+            fov,
             &dynamic_vertices,
             &dynamic_indices,
             &overlay.vertices,
@@ -1458,7 +1613,10 @@ impl ApplicationHandler for LiveApp {
                         };
                         if joined && !finished {
                             match code {
-                                KeyCode::KeyR => state.queue_action(ImmediateAction::Reload),
+                                KeyCode::KeyR => {
+                                    state.reload_until = state.time + 1.8;
+                                    state.queue_action(ImmediateAction::Reload);
+                                }
                                 KeyCode::KeyE => state.toggle_swap(),
                                 KeyCode::Digit1 => {
                                     state.queue_action(ImmediateAction::SwapWeapon(0))
@@ -1572,6 +1730,26 @@ mod tests {
     }
 
     #[test]
+    fn scope_fov_narrows_projection() {
+        let camera = Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let point = Vec4::new(1.0, 0.0, -5.0, 1.0);
+        let wide = camera.view_proj_fov(16.0 / 9.0, 70.0) * point;
+        let zoom = camera.view_proj_fov(16.0 / 9.0, 35.0) * point;
+        let wide_x = wide.x / wide.w;
+        let zoom_x = zoom.x / zoom.w;
+        assert!(zoom_x.abs() > wide_x.abs() * 1.5);
+        assert!((wide_y_norm(&wide) - 0.0).abs() < 1e-6);
+    }
+
+    fn wide_y_norm(v: &Vec4) -> f32 {
+        v.y / v.w
+    }
+
+    #[test]
     fn viewmodel_and_beam_emit_valid_geometry() {
         let camera = Camera {
             pos: Vec3::ZERO,
@@ -1589,9 +1767,10 @@ mod tests {
             0.0,
             0.0,
             0.0,
+            true,
         );
-        assert_eq!(vertices.len(), 10 * 24);
-        assert_eq!(indices.len(), 10 * 36);
+        assert_eq!(vertices.len(), 14 * 24);
+        assert_eq!(indices.len(), 14 * 36);
         assert!(indices.iter().all(|i| (*i as usize) < vertices.len()));
         // The viewmodel sits in front of the camera (negative Z at yaw 0).
         assert!(vertices.iter().any(|v| v.pos[2] < -0.2));
