@@ -69,6 +69,7 @@
 - [x] Ack-replay prediction (`MOVE_SPEED=1.55`, rewind to `local_state_idx`, replay unacked inputs); live headless `predErr` 0.00–0.15, 0 snaps (was 0.58–1.39 with snaps).
 - [x] Camera height fix (`EYE_HEIGHT=0.22` above egg centre) and top-down camera (`--topdown` / `M`, FOV 58, egg/base/aim dots/`YOU` tag, mouse Y ignored).
 - [x] Render/lighting fix: skip uncolored child collider meshes (removes white spots/strips), sky gradient / dark slate void, hemisphere ambient, tone mapping, subtle colour variation.
+- [x] Input-delay fix: 120 Hz live `step_fine` prediction, immediate `predicted` publish, 16 ms world snapshots, direct camera follow (30 Hz wire `syncMe` unchanged); `N` full-map 2D overlay, `P` focus toggle without leaving the game; `--game <link|code>` share-link join and printed share link on start; 67 tests.
 - [ ] Local jump arc, vertical collision and stair climbing.
 - [ ] Real player/weapon/item models (`models/egg.glb` needs Draco decode), animations, grenade arc, hit markers.
 - [ ] Audio (gunshots, footsteps, UI).

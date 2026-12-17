@@ -17,7 +17,13 @@ cargo run --release -- --session analysis/session.json --region useast \
 # start in top-down view (or press M in game)
 cargo run --release -- --session analysis/session.json --region uswest \
   --play-type 1 --map 64 --game-type 2 --play3d --topdown --seconds 45
+
+# join a share link or plain game code (matchmaker joinGame / browser joinPrivateGame)
+cargo run --release -- --session analysis/session.json \
+  --game "https://shellshock.io/#some-game-code" --play3d
 ```
+
+The client prints `[match] share link: https://shellshock.io/#<game-code>` when it starts.
 
 Offline map checks:
 
@@ -42,11 +48,13 @@ Offline map checks:
 | `F` | Melee |
 | `V` (hold) | Scope: 35° zoom, scope mask and reticle, viewmodel hidden; also sends the scope key bit |
 | `M` | Toggle top-down / first-person camera |
+| `N` | Toggle full-map 2D overlay (whole map, walls at current layer, floor, items, players) |
 | `Tab` (hold) | Scoreboard (hides feed and death/capture panels) |
 | `Enter` | Open chat input; `Esc` cancels, `Enter` sends |
+| `P` | Release/recapture the mouse without leaving the game (stays connected; cursor is free) |
 | `Esc` | Release mouse first, then close window (or `Ctrl+C` in terminal) |
 
-Top-down view (`M` or `--topdown`) is an over-the-shoulder 3D view: camera 8.2 units up and 3.2 back, aimed ahead of the egg, FOV 58°. It draws your blue egg, yellow base and aim dots and a `YOU` tag. Mouse X turns aim; mouse Y is ignored; scope and viewmodel are disabled; movement follows the camera yaw.
+Top-down view (`M` or `--topdown`) is an over-the-shoulder 3D view: camera 8.2 units up and 3.2 back, aimed ahead of the egg, FOV 58°. It draws your blue egg, yellow base and aim dots and a `YOU` tag. Mouse X turns aim; mouse Y is ignored; scope and viewmodel are disabled; movement follows the camera yaw. `N` opens a separate full-map 2D overlay from `SceneData` footprint + `CollisionGrid` at the player's body layer, with local marker/direction, team/enemy markers, items and the free Spatula; `N` closes it again. `P` (or losing window focus) releases the cursor and shows an `UNFOCUSED - CURSOR FREE` panel while the network task stays in the game.
 
 `--seconds N` disconnects the network task after N seconds; the window stays open until you close it.
 
@@ -72,10 +80,10 @@ Tokio task: matchmaker -> game socket -> protocol -> World / LocalPredictor
 ```
 
 - `src/live.rs` holds `SharedLive`, `LiveView` and `LiveStats`, shared between the network task (`src/game.rs`) and the window (`src/liveview.rs`).
-- The network task drains shared input actions at 30 Hz, sends `syncMe` samples, publishes world/prediction/stats, and auto-fetches live map assets on `gameJoined`.
+- The network task drains shared input actions at 30 Hz, sends `syncMe` samples, publishes world/prediction/stats, and auto-fetches live map assets on `gameJoined`. In live 3D mode a 120 Hz `pred_tick` reads the shared input and steps `LocalPredictor::step_fine` (published to `LiveView.predicted` immediately), while `sync_tick` at 30 Hz closes each wire sample with `advance_sample` and accumulates 3 samples per `syncMe`. `ui_tick` publishes the cloned world at 16 ms.
 - The window feeds held keys/mouse deltas into the shared input state, renders the latest snapshot each frame, and posts queued game actions (respawn, reload, swap, grenade, melee, chat).
-- Camera: the player `pos.y` is the egg centre (spawn cells sit one layer above ground), so first-person eye = predicted local position + `EYE_HEIGHT` 0.22 (about 0.72 above the ground top), smoothed while alive, snapped on respawn. Initial yaw uses `open_spawn_yaw`: scores solid manifest cells 1–3 cells ahead and prefers directions toward map centre.
-- The asset task publishes the `CollisionGrid` into `LiveView.collision`; `game.rs` copies it into `LocalPredictor.collision` each sync tick so prediction uses the same walls as rendering.
+- Camera: the player `pos.y` is the egg centre (spawn cells sit one layer above ground), so first-person eye = predicted local position + `EYE_HEIGHT` 0.22 (about 0.72 above the ground top). The camera follows the 120 Hz predicted position directly while alive (no extra smoothing lag), snapped on respawn. Initial yaw uses `open_spawn_yaw`: scores solid manifest cells 1–3 cells ahead and prefers directions toward map centre.
+- The asset task publishes the `CollisionGrid` into `LiveView.collision`; `game.rs` copies it into `LocalPredictor.collision` each prediction/sync tick so prediction uses the same walls as rendering.
 
 ## Live verification (2026-12-16)
 
@@ -91,12 +99,20 @@ Tokio task: matchmaker -> game socket -> protocol -> World / LocalPredictor
 - Live window on private map 64 (`--play3d --topdown --seconds 40`, uswest): top-down start showed the full map with clear green/gray terrain, dark slate void outside map bounds, blue egg at `YOU` with yellow base and aim dots; no white collider blocks/strips. Captures viewed after moving forward (W 1.0 s) and strafing into a wall (D 1.0 s, blocked), then toggling `M` to first-person and walking into the wall (view stopped flush at the wall, did not pass through). Log: 886 prefabs, 142,196 vertices, 87,552 triangles, 0 decode errors.
 - Unit tests: 63 pass, including collision grid filtering/movement and prediction replay/stale-ack/wall tests.
 
+## Live verification (input delay, 2D map, share links, unfocus)
+
+- **Input delay fix:** the live loop now steps prediction at 120 Hz and publishes `predicted` immediately (plus 16 ms world snapshots); the window camera follows prediction directly instead of exponential smoothing. The 30 Hz `syncMe` wire sampling is unchanged, with acks anchored to `advance_sample` boundaries. Headless 30 Hz prediction tests still pass; `cargo test` = 67 pass. The live UI feel was not measured with an input-latency tool, but the prediction/camera path and screenshot movement were checked live.
+- **Custom game link:** `matchmaker::parse_game_code` accepts `https://shellshock.io/#code`, `#code`, or a plain code; `matchmaker::join_game` sends `{"command":"joinGame","id":code,"observe":false,"sessionId":...}`. The browser's share link is `parsedUrl.root + "#" + gameFound.id`. `--game`/`--join`/`--game-link` joins directly; every start prints `[match] share link: https://shellshock.io/#<id> (game code: <id>)`. Live two-client test: host created private map 64 (`flex-mode-meal`), second client joined `https://shellshock.io/#flex-mode-meal` with a fresh session, saw 2 players, 0 decode errors.
+- **Whole-map 2D overlay (`N`):** `SceneData` now stores `width`, `depth` and an XZ `footprint` mask; `CollisionGrid::is_solid_cell` is public. The overlay draws floor cells, wall cells at the local player's body layer, map outline, items, free Spatula, and player markers with facing lines. Live map 64 window captures (`analysis/check_map2d.png`, ignored) showed the full 16×29 map, layout walls, items and blue local marker; map title includes the layer.
+- **Unfocus (`P`):** `P` releases/recaptures the mouse and `Focused(false)` also releases; the game stays connected and alive. Capture (`analysis/check_unfocused.png`, ignored) showed `UNFOCUSED - CURSOR FREE` with `GAME STAYS CONNECTED` while the map stayed visible and log printed `[live] unfocused: cursor is free, game stays connected`.
+
 ## Known gaps
 
+- No enemy AI, bots, aimbots, wallhacks or pathfinding on live human players (project rule: normal client protocol only).
 - Collision is horizontal only: no jump/vertical physics, stair climbing or ceiling checks; jump is only a held key bit (no local jump arc).
 - Remote players are simple egg spheres + beak/gun boxes; no `models/egg.glb` yet, no leg animation, no interpolation buffer beyond the latest `syncThem`.
 - No lightmap decode, skybox textures, AO or real textures; geometry uses vertex colours only. White collider child meshes are now skipped; remaining white/pale parts (icicles, snow, stockings, candy canes) are real prefabs.
-- No audio, no main menu, no server/region/map picker UI yet (all via CLI flags), no account/loadout UI.
+- No audio, no clickable main menu, server/region/map picker or share-link UI yet (all via CLI flags); custom share links work through `--game`. No account/loadout UI.
 - HUD font has uppercase letters, digits and basic punctuation only; no lowercase or accented characters.
 - No real reload animation, melee swing, grenade projectile arc or scope lens distortion, and no hit markers or damage numbers; explosions are simple spheres. Muzzle flash, reload text and scope zoom/mask are in.
 - No text chat history log panel beyond the feed; scoreboard stats depend on live `die` packets (kills/deaths are tracked locally).
