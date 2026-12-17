@@ -12,6 +12,7 @@ mod maps;
 mod matchmaker;
 mod prediction;
 mod protocol;
+mod render;
 mod script;
 mod session;
 mod terminal;
@@ -36,6 +37,9 @@ OPTIONS:
   --map <idx>          Map index 0-115 for create private (requires --play-type 1)
   --list-maps          Print the live map catalog and exit
   --inspect-map-dir <dir>  Parse a map folder from tools/map_assets.py and print stats
+  --render <dir>       Open the 3D map viewer for a map folder (manifest + map.glb)
+  --screenshot <path>  With --render: draw one offscreen frame to PNG and exit
+  --camera <x,y,z,yaw,pitch>  Starting camera for --render (radians)
   --name <name>        Player name (default: RustyEgg<id mod 1000>)
   --class <0-6>        Loadout/class index (default: 0)
   --seconds <n>        How long to stay in the game (default: 20; with --play: until Esc)
@@ -70,6 +74,9 @@ struct Args {
     map: Option<u8>,
     list_maps: bool,
     inspect_map_dir: Option<PathBuf>,
+    render: Option<PathBuf>,
+    screenshot: Option<PathBuf>,
+    camera: Option<String>,
     name: Option<String>,
     class_idx: u8,
     seconds: Option<u64>,
@@ -95,6 +102,9 @@ impl Default for Args {
             map: None,
             list_maps: false,
             inspect_map_dir: None,
+            render: None,
+            screenshot: None,
+            camera: None,
             name: None,
             class_idx: 0,
             seconds: None,
@@ -150,6 +160,11 @@ fn parse_args() -> Result<Args> {
             "--inspect-map-dir" => {
                 parsed.inspect_map_dir = Some(PathBuf::from(next_value(&mut args, &arg)?))
             }
+            "--render" => parsed.render = Some(PathBuf::from(next_value(&mut args, &arg)?)),
+            "--screenshot" => {
+                parsed.screenshot = Some(PathBuf::from(next_value(&mut args, &arg)?))
+            }
+            "--camera" => parsed.camera = Some(next_value(&mut args, &arg)?),
             "--name" => parsed.name = Some(next_value(&mut args, &arg)?),
             "--class" => {
                 parsed.class_idx = next_value(&mut args, &arg)?
@@ -220,6 +235,12 @@ fn parse_args() -> Result<Args> {
     if parsed.map.is_some() && parsed.play_type != 1 {
         bail!("--map requires --play-type 1 (create private)");
     }
+    if parsed.screenshot.is_some() && parsed.render.is_none() {
+        bail!("--screenshot requires --render <dir>");
+    }
+    if parsed.camera.is_some() && parsed.render.is_none() {
+        bail!("--camera requires --render <dir>");
+    }
     Ok(parsed)
 }
 
@@ -234,6 +255,23 @@ async fn run(args: Args) -> Result<()> {
     }
     if let Some(dir) = &args.inspect_map_dir {
         mapdata::inspect_directory(dir)?;
+        return Ok(());
+    }
+    if let Some(dir) = &args.render {
+        let scene = render::SceneData::load(dir)?;
+        println!("[render] loaded {}", scene.summary());
+        let camera = args
+            .camera
+            .as_deref()
+            .map(render::Camera::parse)
+            .transpose()?;
+        if let Some(path) = &args.screenshot {
+            let camera = camera.unwrap_or(scene.camera_start);
+            render::render_screenshot(&scene, &camera, 1280, 720, path)?;
+            println!("[render] wrote screenshot {}", path.display());
+            return Ok(());
+        }
+        render::run_viewer(scene, camera)?;
         return Ok(());
     }
     println!("[match] fetching regions from matchmaker...");
