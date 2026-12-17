@@ -46,7 +46,8 @@ Rust client
 | `src/render.rs` | wgpu renderer core: static map instancing + vertex-colour lighting/fog shader, dynamic mesh pipeline (`render_scene`), overlay quad pipeline; offline viewer, offscreen screenshot, `open_spawn_yaw` |
 | `src/scene.wgsl`, `src/overlay.wgsl` | Map/dynamic lit shader and HUD overlay shader |
 | `src/live.rs` | `SharedLive`, `LiveView`, `LiveStats` shared between network task and 3D window |
-| `src/liveview.rs` | Live 3D winit/wgpu window: mouse capture, WASD/actions, camera smoothing, remote eggs/items/tracers/explosions, first-person viewmodel, bitmap-font HUD, scoreboard, chat, death/disconnect panels |
+| `src/liveview.rs` | Live 3D winit/wgpu window: mouse capture, WASD/actions, render-frame prediction stepping, 240 FPS frame limiter, remote eggs/items/tracers/explosions, gun rendering, bitmap-font HUD, scoreboard, chat, death/disconnect panels |
+| `src/guns.rs` | Procedural gun models (30+ parts each) for the seven primaries and Cluck 9mm; first-person viewmodel, third-person held gun, muzzle flash |
 | `src/game.rs` | Game socket connect, handshake, ping/keepAlive loop, input script/terminal/3D integration, shared state + motion sync, map asset fetch, manual actions, prediction reconcile, packet stats |
 | `src/main.rs` | CLI (`--play`, `--play3d`, `--render`, `--screenshot`, `--camera`, `--script`, `--control`, `--move`, ...), wires network task and window together |
 
@@ -71,8 +72,8 @@ Rust client
 2. **World model** (done for live play): players, ammo, items, feed, mode state, map lookup; JSON snapshot.
 3. **Input/controller** (done for terminal and 3D): keyboard bits, mouse look/fire, view state, script runner, actions; local prediction (dead reckoning, no map collision yet).
 4. **Playable terminal client** (alpha done, fallback): HUD, radar, scoreboard, chat, controls. See [[Playable Terminal Client]].
-5. **Native 3D client** (live alpha done): wgpu 0.20 + winit 0.30 window, live manifest/GLB map rendering, instanced prefabs, vertex-colour lighting/fog, remote players/items/beams/explosions, first-person Gun viewmodel, HUD/scoreboard/chat, mouse capture, runtime map download. See [[Live 3D Client]].
-6. **Direct replica polish** (next): map collision/physics, real models (`models/egg.glb`, weapon viewmodels), lightmap/skybox, audio, menus/server browser, account/loadout, embedded auth.
+5. **Native 3D client** (live alpha done): wgpu 0.20 + winit 0.30 window, live manifest/GLB map rendering, instanced prefabs, vertex-colour lighting/fog, remote players/items/beams/explosions, detailed procedural gun viewmodels (first and third person), 240 FPS cap, HUD/scoreboard/chat, mouse capture, runtime map download. See [[Live 3D Client]].
+6. **Direct replica polish** (next): jump/vertical physics, real egg/hat models (`models/egg.glb` needs Draco), lightmap/skybox, audio, menus/server browser, account/loadout, embedded auth.
 
 ## Open questions
 
