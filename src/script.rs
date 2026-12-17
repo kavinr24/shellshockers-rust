@@ -249,6 +249,7 @@ impl ScriptRunner {
         })
     }
 
+    #[allow(dead_code)]
     pub fn is_finished(&self) -> bool {
         self.finished && self.active.is_none() && self.steps.is_empty()
     }

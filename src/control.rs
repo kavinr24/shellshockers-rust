@@ -21,6 +21,7 @@ pub const KEY_JUMP: u8 = 16;
 /// Key bit for primary fire (`MOUSE 0`).
 pub const KEY_FIRE: u8 = 32;
 /// Key bit for melee (`F`).
+#[allow(dead_code)]
 pub const KEY_MELEE: u8 = 64;
 /// Key bit for scope/aim (`Shift`).
 pub const KEY_SCOPE: u8 = 128;

@@ -92,6 +92,7 @@ impl LocalPredictor {
         false
     }
 
+    #[allow(dead_code)]
     pub fn error_after_reconcile(&self) -> f32 {
         self.predicted.horizontal_distance(self.server)
     }

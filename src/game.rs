@@ -8,6 +8,7 @@ use crate::prediction::LocalPredictor;
 use crate::protocol::{CommCode, Decoder, Packet};
 use crate::script::ScriptRunner;
 use crate::session::Session;
+use crate::terminal::{self, ChatState, TerminalUi};
 use crate::world::World;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -16,11 +17,32 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
+pub(crate) static LOGGING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+macro_rules! glog {
+    ($($arg:tt)*) => {
+        if crate::game::LOGGING.load(std::sync::atomic::Ordering::Relaxed) {
+            println!($($arg)*);
+        }
+    };
+}
+
+macro_rules! gelog {
+    ($($arg:tt)*) => {
+        if crate::game::LOGGING.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 pub struct GameRunOptions {
     pub player_name: String,
     pub class_idx: u8,
     pub hide_badge: bool,
-    pub duration: Duration,
+    /// Run time limit; None keeps playing until the user quits or the socket closes.
+    pub duration: Option<Duration>,
+    /// Interactive terminal mode: keyboard, HUD, radar, chat.
+    pub play: bool,
     /// Respawn and send live `syncMe` movement packets.
     pub control: bool,
     /// Hold forward (`W`) while alive.
@@ -123,8 +145,16 @@ pub async fn run_game(
     session: &Session,
     opts: GameRunOptions,
 ) -> Result<GameStats> {
+    let play = opts.play;
+    LOGGING.store(!play, std::sync::atomic::Ordering::Relaxed);
+    let mut term = if play {
+        Some(TerminalUi::enter()?)
+    } else {
+        None
+    };
+    let mut chat = ChatState::default();
     let url = game_url(found);
-    println!("[game] connecting {url}");
+    glog!("[game] connecting {url}");
     let mut ws = tokio::time::timeout(Duration::from_secs(15), connect(&url))
         .await
         .context("timed out connecting to the game server")??;
@@ -139,7 +169,7 @@ pub async fn run_game(
         .transpose()?;
     let manual_respawn = script.is_some();
     if let Some(runner) = &script {
-        println!(
+        glog!(
             "[game] loaded input script with {} steps",
             runner.remaining_steps()
         );
@@ -163,6 +193,7 @@ pub async fn run_game(
     let mut last_respawn_request: Option<Instant> = None;
     let mut self_sync_logs: u64 = 0;
     let mut ack_logs: u64 = 0;
+    let mut quit = false;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -174,15 +205,49 @@ pub async fn run_game(
         tokio::time::interval(opts.keepalive.unwrap_or(Duration::from_secs(15)));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive_tick.tick().await; // consume the immediate first tick
-    let sleep = tokio::time::sleep(opts.duration);
+    let mut ui_tick = tokio::time::interval(Duration::from_millis(50));
+    ui_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ui_tick.tick().await; // consume the immediate first tick
+    let deadline = opts.duration;
+    let sleep = async move {
+        match deadline {
+            Some(duration) => tokio::time::sleep(duration).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::pin!(sleep);
 
     loop {
         tokio::select! {
             _ = &mut sleep => {
-                println!("[game] run duration reached, closing socket");
+                glog!("[game] run duration reached, closing socket");
                 let _ = ws.close(None).await;
                 break;
+            }
+            _ = ui_tick.tick(), if play => {
+                if terminal::poll_terminal(&mut input, &mut chat, &mut world)? {
+                    quit = true;
+                }
+                if quit {
+                    let _ = ws.close(None).await;
+                    break;
+                }
+                if let Some(ui) = term.as_mut() {
+                    let hint = if joined && world.local_alive() {
+                        "Enter = chat.  Hold J to fire.  Arrow keys look around."
+                    } else {
+                        ""
+                    };
+                    ui.draw_game(
+                        &world,
+                        &input,
+                        &stats,
+                        &predictor,
+                        joined,
+                        &chat,
+                        hint,
+                    )?;
+                }
             }
             _ = sync_tick.tick(), if opts.control && joined => {
                 if let Some(runner) = script.as_mut() {
@@ -212,7 +277,7 @@ pub async fn run_game(
                         }
                         _ => {}
                     }
-                    println!("[game] action: sent {label}");
+                    glog!("[game] action: sent {label}");
                 }
                 if alive {
                     if let Some(key) = coords_key {
@@ -245,7 +310,7 @@ pub async fn run_game(
                     .context("failed to send keepAlive")?;
                 stats.keepalives_sent += 1;
                 if stats.keepalives_sent <= 3 {
-                    println!("[game] sent keepAlive #{}", stats.keepalives_sent);
+                    glog!("[game] sent keepAlive #{}", stats.keepalives_sent);
                 }
             }
             _ = tick.tick(), if joined => {
@@ -255,6 +320,7 @@ pub async fn run_game(
                 ping_sent_at = Some(Instant::now());
                 if opts.control
                     && !manual_respawn
+                    && !play
                     && !alive
                     && last_respawn_request
                         .map_or(true, |t| t.elapsed() >= Duration::from_millis(950))
@@ -263,12 +329,12 @@ pub async fn run_game(
                         .await
                         .context("failed to send requestRespawn")?;
                     last_respawn_request = Some(Instant::now());
-                    println!("[game] control: sent requestRespawn (retry)");
+                    glog!("[game] control: sent requestRespawn (retry)");
                 }
             }
             message = ws.next() => {
                 let Some(message) = message else {
-                    println!("[game] socket stream ended");
+                    glog!("[game] socket stream ended");
                     break;
                 };
                 let message = message.context("game WebSocket error")?;
@@ -292,7 +358,7 @@ pub async fn run_game(
                                             opts.class_idx,
                                             opts.hide_badge,
                                         );
-                                        println!(
+                                        glog!(
                                             "[game] socketReady -> sending joinGame ({} bytes, name={:?}, class={})",
                                             join.len(),
                                             opts.player_name,
@@ -305,7 +371,7 @@ pub async fn run_game(
                                     }
                                 }
                                 Packet::GameJoined(g) => {
-                                    println!(
+                                    glog!(
                                         "[game] gameJoined: player_id={} team={} mode={} map_idx={} player_limit={} owner={} private={}",
                                         g.player_id, g.team, g.game_mode, g.map_idx, g.player_limit, g.is_owner, g.is_private
                                     );
@@ -318,10 +384,10 @@ pub async fn run_game(
                                         .context("failed to send eventModifier")?;
                                     joined = true;
                                     tick.reset();
-                                    println!("[game] joined; sent clientReady + eventModifier; starting 1s ping loop");
+                                    glog!("[game] joined; sent clientReady + eventModifier; starting 1s ping loop");
                                     if opts.control {
                                         if manual_respawn {
-                                            println!(
+                                            glog!(
                                                 "[game] control: enabled as player #{}; waiting for script/player respawn",
                                                 g.player_id
                                             );
@@ -330,7 +396,7 @@ pub async fn run_game(
                                                 .await
                                                 .context("failed to send requestRespawn")?;
                                             last_respawn_request = Some(Instant::now());
-                                            println!(
+                                            glog!(
                                                 "[game] control: enabled as player #{}; sent requestRespawn (yaw={:.2}, pitch={:.2}, move={})",
                                                 g.player_id, opts.yaw, opts.pitch, opts.move_forward
                                             );
@@ -343,12 +409,12 @@ pub async fn run_game(
                                     if my_player_id == Some(p.id) && opts.control && coords_key.is_none() {
                                         let key = control::coords_key(&p.unique_id);
                                         coords_key = Some(key);
-                                        println!(
+                                        glog!(
                                             "[game] control: self unique_id={:?} -> coords key=0x{:04x}",
                                             p.unique_id, key
                                         );
                                     }
-                                    println!(
+                                    glog!(
                                         "[game] + player #{} {:?} (safe={:?}) class={} team={} hp={} pos=({:.1},{:.1},{:.1}) map_idx={} mode={}",
                                         p.id, p.name, p.safe_name, p.class_idx, p.team, p.hp,
                                         p.pos.x, p.pos.y, p.pos.z, p.map_idx, p.game_mode
@@ -356,21 +422,21 @@ pub async fn run_game(
                                 }
                                 Packet::RemovePlayer { player_id } => {
                                     if let Some(name) = players.remove(&player_id) {
-                                        println!("[game] - player #{player_id} {name:?} left");
+                                        glog!("[game] - player #{player_id} {name:?} left");
                                     } else {
-                                        println!("[game] - player #{player_id} left");
+                                        glog!("[game] - player #{player_id} left");
                                     }
                                 }
                                 Packet::SwapWeapon {
                                     player_id,
                                     weapon_idx,
                                 } => {
-                                    println!("[game] swapWeapon player={player_id} weapon={weapon_idx}");
+                                    glog!("[game] swapWeapon player={player_id} weapon={weapon_idx}");
                                 }
                                 Packet::SpawnItem(s) => {
                                     stats.spawn_items += 1;
                                     if stats.spawn_items <= 3 {
-                                        println!(
+                                        glog!(
                                             "[game] spawnItem id={} kind={} pos=({:.1},{:.1},{:.1})",
                                             s.id, s.kind, s.pos.x, s.pos.y, s.pos.z
                                         );
@@ -379,7 +445,7 @@ pub async fn run_game(
                                 Packet::Fire(f) => {
                                     stats.fire += 1;
                                     if stats.fire <= 3 {
-                                        println!(
+                                        glog!(
                                             "[game] fire player={} origin=({:.1},{:.1},{:.1}) dir=({:.2},{:.2},{:.2})",
                                             f.player_id, f.origin.x, f.origin.y, f.origin.z, f.dir.x, f.dir.y, f.dir.z
                                         );
@@ -387,29 +453,29 @@ pub async fn run_game(
                                 }
                                 Packet::ThrowGrenade(g) => {
                                     stats.grenades += 1;
-                                    println!(
+                                    glog!(
                                         "[game] throwGrenade player={} origin=({:.1},{:.1},{:.1}) vel=({:.2},{:.2},{:.2})",
                                         g.player_id, g.origin.x, g.origin.y, g.origin.z,
                                         g.velocity.x, g.velocity.y, g.velocity.z
                                     );
                                 }
                                 Packet::Melee { player_id } => {
-                                    println!("[game] melee player={player_id}");
+                                    glog!("[game] melee player={player_id}");
                                 }
                                 Packet::SwitchTeam { player_id, team } => {
-                                    println!("[game] switchTeam player={player_id} team={team}");
+                                    glog!("[game] switchTeam player={player_id} team={team}");
                                 }
                                 Packet::BeginShellStreak { player_id, streak } => {
-                                    println!("[game] beginShellStreak player={player_id} streak={streak}");
+                                    glog!("[game] beginShellStreak player={player_id} streak={streak}");
                                 }
                                 Packet::EndShellStreak { player_id, streak } => {
-                                    println!("[game] endShellStreak player={player_id} streak={streak}");
+                                    glog!("[game] endShellStreak player={player_id} streak={streak}");
                                 }
                                 Packet::UpdateBalance { balance } => {
-                                    println!("[game] updateBalance balance={balance}");
+                                    glog!("[game] updateBalance balance={balance}");
                                 }
                                 Packet::HitMeHardBoiled(h) => {
-                                    println!(
+                                    glog!(
                                         "[game] hitMeHardBoiled shield={} hp={} knock=({:.2},{:.2})",
                                         h.shield, h.hp, h.dx, h.dz
                                     );
@@ -417,17 +483,17 @@ pub async fn run_game(
                                 Packet::HitThem { player_id, hp } => {
                                     stats.hits += 1;
                                     if stats.hits <= 5 {
-                                        println!("[game] hitThem player={player_id} hp={hp}");
+                                        glog!("[game] hitThem player={player_id} hp={hp}");
                                     }
                                 }
                                 Packet::HitMe { hp, dx, dz } => {
-                                    println!("[game] hitMe hp={hp} knock=({dx:.2},{dz:.2})");
+                                    glog!("[game] hitMe hp={hp} knock=({dx:.2},{dz:.2})");
                                 }
                                 Packet::SyncThem(s) => {
                                     stats.sync_them += 1;
                                     if stats.sync_them <= 2 {
                                         let sample = &s.samples[0];
-                                        println!(
+                                        glog!(
                                             "[game] syncThem #{} player={} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} keymask=0x{:02x} yaw={:.2} pitch={:.2} scale={}",
                                             stats.sync_them, s.player_id, s.pos.x, s.pos.y, s.pos.z, s.climbing,
                                             sample.control_keys, sample.keymask, sample.yaw, sample.pitch, sample.scale
@@ -437,7 +503,7 @@ pub async fn run_game(
                                         let sample = &s.samples[2];
                                         self_sync_logs += 1;
                                         if self_sync_logs <= 3 || self_sync_logs % 10 == 0 {
-                                            println!(
+                                            glog!(
                                                 "[game] self syncThem #{self_sync_logs} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} keymask=0x{:02x} yaw={:.2} pitch={:.2}",
                                                 s.pos.x, s.pos.y, s.pos.z, s.climbing,
                                                 sample.control_keys, sample.keymask, sample.yaw, sample.pitch
@@ -453,13 +519,13 @@ pub async fn run_game(
                                         stats.prediction_snaps = predictor.snaps;
                                         ack_logs += 1;
                                         if ack_logs <= 3 || ack_logs % 10 == 0 {
-                                            println!(
+                                            glog!(
                                                 "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{} predErr={:.2}",
                                                 s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store, predictor.last_error
                                             );
                                         }
                                     } else {
-                                        println!(
+                                        glog!(
                                             "[game] syncMe player={} state_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{}",
                                             s.player_id, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store
                                         );
@@ -467,18 +533,23 @@ pub async fn run_game(
                                 }
                                 Packet::Die(d) => {
                                     stats.deaths += 1;
-                                    println!(
+                                    glog!(
                                         "[game] die killed={} killer={} cause={} extra=({},{})",
                                         d.killed_id, d.killer_id, d.damage_cause, d.a, d.b
                                     );
                                     if my_player_id == Some(d.killed_id) {
                                         alive = false;
                                         pending_samples.clear();
+                                        if play {
+                                            input.clear_held();
+                                        }
                                         if opts.control {
-                                            if manual_respawn {
-                                                println!("[game] control: local player died; waiting for manual/script respawn");
+                                            if play {
+                                                glog!("[game] play: local player died; waiting for T/Space respawn");
+                                            } else if manual_respawn {
+                                                glog!("[game] control: local player died; waiting for manual/script respawn");
                                             } else {
-                                                println!("[game] control: local player died; respawn retry active");
+                                                glog!("[game] control: local player died; respawn retry active");
                                             }
                                         }
                                     }
@@ -486,12 +557,12 @@ pub async fn run_game(
                                 Packet::Reload { player_id } => {
                                     stats.reloads += 1;
                                     if stats.reloads <= 5 {
-                                        println!("[game] reload player={player_id}");
+                                        glog!("[game] reload player={player_id}");
                                     }
                                 }
                                 Packet::Respawn(r) => {
                                     stats.respawns += 1;
-                                    println!(
+                                    glog!(
                                         "[game] respawn player={} pos=({:.1},{:.1},{:.1}) ammo={}/{}/{}/{} grenades={}",
                                         r.player_id, r.pos.x, r.pos.y, r.pos.z,
                                         r.primary_rounds, r.primary_store, r.secondary_rounds, r.secondary_store, r.grenades
@@ -506,24 +577,24 @@ pub async fn run_game(
                                         ack_logs = 0;
                                         if opts.control {
                                             if coords_key.is_some() {
-                                                println!(
+                                                glog!(
                                                     "[game] control: respawned; starting 30 Hz syncMe (move={})",
                                                     opts.move_forward
                                                 );
                                             } else {
-                                                println!("[game] control: respawned; waiting for own addPlayer unique_id key");
+                                                glog!("[game] control: respawned; waiting for own addPlayer unique_id key");
                                             }
                                         }
                                     }
                                 }
                                 Packet::MetaGameState(m) => {
                                     if let Some(k) = &m.kotc {
-                                        println!(
+                                        glog!(
                                             "[game] metaGameState KOTC: stage={} zone={} capturing_team={} progress={} capturing={} scores={}/{}",
                                             k.stage, k.zone_idx, k.team_capturing, k.capture_progress, k.num_capturing, m.team1, m.team2
                                         );
                                     } else {
-                                        println!(
+                                        glog!(
                                             "[game] metaGameState: team1={} team2={} spatula=({:.2},{:.2},{:.2}) controlled_by={} team={}",
                                             m.team1, m.team2, m.spatula_pos.x, m.spatula_pos.y, m.spatula_pos.z,
                                             m.controlled_by, m.controlled_by_team
@@ -532,7 +603,7 @@ pub async fn run_game(
                                 }
                                 Packet::Explode(e) => {
                                     stats.explosions += 1;
-                                    println!(
+                                    glog!(
                                         "[game] explode type={} item={} pos=({:.1},{:.1},{:.1}) damage={} radius={:.2}",
                                         e.item_type, e.item, e.pos.x, e.pos.y, e.pos.z, e.damage, e.radius
                                     );
@@ -540,48 +611,48 @@ pub async fn run_game(
                                 Packet::CollectItem(c) => {
                                     stats.collects += 1;
                                     if stats.collects <= 5 {
-                                        println!(
+                                        glog!(
                                             "[game] collectItem player={} kind={} weapon={} item_id={}",
                                             c.player_id, c.kind, c.apply_to_weapon, c.id
                                         );
                                     }
                                 }
                                 Packet::ChangeCharacter(c) => {
-                                    println!(
+                                    glog!(
                                         "[game] changeCharacter player={} class={} primary={} hat={} color={}",
                                         c.player_id, c.class_idx, c.primary, c.hat, c.shell_color
                                     );
                                 }
                                 Packet::Pause { player_id } => {
-                                    println!("[game] pause player={player_id}");
+                                    glog!("[game] pause player={player_id}");
                                 }
                                 Packet::RespawnDenied => {
-                                    println!("[game] respawnDenied");
+                                    glog!("[game] respawnDenied");
                                 }
                                 Packet::GameAction { action } => {
-                                    println!("[game] gameAction action={action}");
+                                    glog!("[game] gameAction action={action}");
                                 }
                                 Packet::Chat(c) => {
                                     stats.chat += 1;
-                                    println!("[game] chat player={} flags={} {:?}", c.player_id, c.flags, c.text);
+                                    glog!("[game] chat player={} flags={} {:?}", c.player_id, c.flags, c.text);
                                 }
                                 Packet::GameOptions(g) => {
-                                    println!(
+                                    glog!(
                                         "[game] gameOptions gravity={}/4 damage={}/4 regen={}/4 flags={} disabled={:?}",
                                         g.gravity, g.damage, g.health_regen, g.flags, g.weapons_disabled
                                     );
                                 }
                                 Packet::MusicInfo(text) => {
-                                    println!("[game] musicInfo ({} chars)", text.len());
+                                    glog!("[game] musicInfo ({} chars)", text.len());
                                 }
                                 Packet::PlayerInfo { player_id, db_id, ip } => {
-                                    println!("[game] playerInfo player={} db_id_len={} ip_len={}", player_id, db_id.len(), ip.len());
+                                    glog!("[game] playerInfo player={} db_id_len={} ip_len={}", player_id, db_id.len(), ip.len());
                                 }
                                 Packet::ChallengeCompleted {
                                     player_id,
                                     challenge_id,
                                 } => {
-                                    println!("[game] challengeCompleted player={player_id} challenge={challenge_id}");
+                                    glog!("[game] challengeCompleted player={player_id} challenge={challenge_id}");
                                 }
                                 Packet::Ping => {
                                     stats.pings += 1;
@@ -589,12 +660,12 @@ pub async fn run_game(
                                         let rtt = sent_at.elapsed().as_millis();
                                         stats.last_rtt_ms = Some(rtt);
                                         if stats.pings <= 3 || stats.pings % 10 == 0 {
-                                            println!("[game] ping #{}, rtt={} ms", stats.pings, rtt);
+                                            glog!("[game] ping #{}, rtt={} ms", stats.pings, rtt);
                                         }
                                     }
                                 }
                                 Packet::EventModifier => {
-                                    println!("[game] eventModifier from server");
+                                    glog!("[game] eventModifier from server");
                                 }
                                 Packet::Pong | Packet::ClientReady | Packet::KeepAlive => {}
                             }
@@ -603,7 +674,7 @@ pub async fn run_game(
                         if let Some(err) = outcome.error {
                             stats.decode_errors += 1;
                             if warned_codes.insert(err.code) {
-                                eprintln!(
+                                gelog!(
                                     "[game] decode stopped at offset {} (opcode 0x{:02x}): {}",
                                     err.offset, err.code, err.message
                                 );
@@ -611,16 +682,16 @@ pub async fn run_game(
                         }
                     }
                     Message::Text(text) => {
-                        println!("[game] text frame: {}", text.chars().take(200).collect::<String>());
+                        glog!("[game] text frame: {}", text.chars().take(200).collect::<String>());
                     }
                     Message::Ping(payload) => {
                         ws.send(Message::Pong(payload)).await.context("failed to send pong")?;
                     }
                     Message::Close(frame) => {
                         if let Some(frame) = frame {
-                            println!("[game] server closed socket: code={} reason={:?}", u16::from(frame.code), frame.reason.to_string());
+                            glog!("[game] server closed socket: code={} reason={:?}", u16::from(frame.code), frame.reason.to_string());
                         } else {
-                            println!("[game] server closed socket");
+                            glog!("[game] server closed socket");
                         }
                         break;
                     }
@@ -629,6 +700,9 @@ pub async fn run_game(
             }
         }
     }
+
+    drop(term);
+    let _ = quit;
 
     if let Some(path) = &opts.dump_state {
         if let Some(parent) = path.parent() {
@@ -639,10 +713,10 @@ pub async fn run_game(
         }
         std::fs::write(path, world.to_json())
             .with_context(|| format!("failed to write world snapshot {}", path.display()))?;
-        println!("[game] wrote world snapshot to {}", path.display());
+        glog!("[game] wrote world snapshot to {}", path.display());
     }
 
-    println!(
+    glog!(
         "[game] summary: frames={} bytes={} packets={} players_seen={} syncThem={} syncSent={} actions={} keepAlives={} fire={} hits={} deaths={} respawns={} chat={} spawnItems={} collects={} explosions={} reloads={} pings={} predSnaps={} predErr={:.2} decodeErrors={} lastRttMs={:?}",
         stats.frames_received,
         stats.bytes_received,

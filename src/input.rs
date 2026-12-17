@@ -53,10 +53,12 @@ impl PlayerInput {
         self.keys & (KEY_FORWARD | KEY_BACK | KEY_LEFT | KEY_RIGHT | KEY_JUMP | KEY_SCOPE)
     }
 
+    #[allow(dead_code)]
     pub fn fire_held(&self) -> bool {
         self.fire
     }
 
+    #[allow(dead_code)]
     pub fn is_held(&self, bit: u8) -> bool {
         self.keys & bit != 0
     }
@@ -69,6 +71,7 @@ impl PlayerInput {
         }
     }
 
+    #[allow(dead_code)]
     pub fn toggle_key(&mut self, bit: u8) {
         self.keys ^= bit;
     }
@@ -105,6 +108,7 @@ impl PlayerInput {
         self.actions.drain(..).collect()
     }
 
+    #[allow(dead_code)]
     pub fn pending_action_count(&self) -> usize {
         self.actions.len()
     }

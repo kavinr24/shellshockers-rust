@@ -12,6 +12,7 @@ mod prediction;
 mod protocol;
 mod script;
 mod session;
+mod terminal;
 mod world;
 
 use anyhow::{Context, Result, bail};
@@ -32,7 +33,8 @@ OPTIONS:
   --play-type <0-2>    0 join public, 1 create private, 2 join private (default: 0)
   --name <name>        Player name (default: RustyEgg<id mod 1000>)
   --class <0-6>        Loadout/class index (default: 0)
-  --seconds <n>        How long to stay in the game (default: 20)
+  --seconds <n>        How long to stay in the game (default: 20; with --play: until Esc)
+  --play               Playable terminal mode: keyboard, HUD, radar, chat, scoreboard
   --control            Respawn and send live syncMe movement packets
   --move               Hold forward (W) while alive (implies --control)
   --yaw <radians>      View yaw for control packets (default: 0)
@@ -45,6 +47,12 @@ OPTIONS:
   --list-regions       Only fetch and ping regions, then exit
   -h, --help           Show this help
 
+PLAY CONTROLS (--play):
+  W A S D move, Space jump, V scope, J hold fire, R reload, E swap weapon,
+  Q grenade, F melee, P pause, arrows look, T/Space respawn when dead,
+  Enter chat, Esc or Ctrl+C quit.
+  A terminal of at least 80x24 is recommended.
+
 GET A SESSION:
   python tools/get_session.py --out analysis/session.json
 ";
@@ -56,7 +64,8 @@ struct Args {
     play_type: u8,
     name: Option<String>,
     class_idx: u8,
-    seconds: u64,
+    seconds: Option<u64>,
+    play: bool,
     hide_badge: bool,
     dump_state: Option<PathBuf>,
     list_regions: bool,
@@ -77,7 +86,8 @@ impl Default for Args {
             play_type: 0,
             name: None,
             class_idx: 0,
-            seconds: 20,
+            seconds: None,
+            play: false,
             hide_badge: false,
             dump_state: None,
             list_regions: false,
@@ -120,9 +130,15 @@ fn parse_args() -> Result<Args> {
                     .context("--class must be a number 0..6")?
             }
             "--seconds" => {
-                parsed.seconds = next_value(&mut args, &arg)?
-                    .parse()
-                    .context("--seconds must be a non-negative integer")?
+                parsed.seconds = Some(
+                    next_value(&mut args, &arg)?
+                        .parse()
+                        .context("--seconds must be a non-negative integer")?,
+                )
+            }
+            "--play" => {
+                parsed.play = true;
+                parsed.control = true;
             }
             "--control" => parsed.control = true,
             "--move" => {
@@ -170,6 +186,9 @@ fn parse_args() -> Result<Args> {
     }
     if parsed.class_idx > 6 {
         bail!("--class must be 0..6");
+    }
+    if parsed.play && parsed.script.is_some() {
+        bail!("--play and --script cannot be used together");
     }
     Ok(parsed)
 }
@@ -227,18 +246,28 @@ async fn run(args: Args) -> Result<()> {
     );
 
     let player_name = args.name.unwrap_or_else(|| default_name(&session));
+    let duration = if args.play {
+        args.seconds.map(Duration::from_secs)
+    } else {
+        Some(Duration::from_secs(args.seconds.unwrap_or(20)))
+    };
+    let keepalive = args
+        .keepalive_seconds
+        .or(if args.play { Some(5) } else { None })
+        .map(Duration::from_secs);
     let opts = game::GameRunOptions {
         player_name,
         class_idx: args.class_idx,
         hide_badge: args.hide_badge,
-        duration: Duration::from_secs(args.seconds),
+        duration,
+        play: args.play,
         control: args.control,
         move_forward: args.move_forward,
         yaw: args.yaw,
         pitch: args.pitch,
         dump_state: args.dump_state,
         script: args.script,
-        keepalive: args.keepalive_seconds.map(Duration::from_secs),
+        keepalive,
     };
     let stats = game::run_game(&found, &session, opts).await?;
     println!(
