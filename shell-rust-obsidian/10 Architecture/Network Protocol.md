@@ -43,6 +43,8 @@ URL: `wss://shellshock.io/matchmaker/`
    Errors come as `{"error":"..."}`.
 6. Client sends matchmaker `ping` periodically; optional.
 
+**Header requirement:** the server closes the matchmaker socket with code `4444` (no reason text) if the upgrade request lacks browser-like headers. The Rust client sends `Origin: https://shellshock.io` and a normal Chrome `User-Agent`; Python `websockets` worked without special headers, but tokio-tungstenite did not.
+
 ## 3. Game server (binary WebSocket)
 
 URL: `wss://<subdomain>.shellshock.io/game/<id>` (if the subdomain has a dot, use it as-is; otherwise append `.shellshock.io`).
@@ -134,6 +136,8 @@ All layouts are payload after the opcode byte.
 | 3 | spawnItem | `id u16, type u8, x float, y float, z float` (10 bytes total) |
 | 5 | ping | none (1 byte total) |
 | 14 | changeCharacter | `id u8, weaponIdx u8, primary u16, secondary u16, color u8, hat u16, stamp u16, grenade u16, melee u16, stampX i8, stampY i8` (18 bytes total) |
+| 15 | pause | `id u8` (2 bytes total) |
+| 17 | gameAction | `action u8` (1 reset, 2 pause) |
 | 19 | gameJoined | 8 × u8 (see handshake) |
 | 20 | socketReady | none |
 | 21 | addPlayer | see below (148–156 bytes depending on strings) |
@@ -150,6 +154,7 @@ All layouts are payload after the opcode byte.
 | 37 | die | `killedId u8, killerId u8, u8, u8, damageCause u8` (6 bytes total) |
 | 43 | reload | `id u8` (2 bytes total) |
 | 44 | respawn | `id u8, seed u16, x/y/z float, primaryRounds u8, primaryStore u8, secondaryRounds u8, secondaryStore u8, grenades u8` (15 bytes total) |
+| 45 | respawnDenied | none |
 | 47 | clientReady | none (client → server) |
 | 53 | metaGameState | mode-dependent; Spatula: `team1 u16, team2 u16, x/y/z float, controlledBy u8, controlledByTeam u8, extra u8` (14 bytes total) |
 | 54 | syncMe | `id u8, u8, serverStateIdx u8, x/y/z float, climbing u8, u8, u8` (13 bytes total) |
@@ -186,7 +191,7 @@ Older docs (yolkbot 1.5.12) expect 7-byte samples; the live 1.2 server sends 8. 
 ### metaGameState (53) in Spatula mode
 
 Capture: `35 02 00 02 00 0c 01 fe 04 bb 05 ff ff 2f`
-→ team1 = 2, team2 = 2, x = 0x010c/256 = 2.68, y = 0x04fe/256 = 4.99, z = 0x05bb/256 = 5.73, controlledBy = 255, controlledByTeam = 255, extra = 47.
+→ team1 = 2, team2 = 2, x = 0x010c/256 = 1.05, y = 0x04fe/256 = 4.99, z = 0x05bb/256 = 5.73, controlledBy = 255, controlledByTeam = 255, extra = 47.
 The extra byte is probably new in 1.2 (cooldown/timer?); the decoder consumes it so stacked packets stay aligned.
 
 ## 6. Sources

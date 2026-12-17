@@ -27,8 +27,10 @@ Rendering, input, physics and UI come after the network layer is reliable.
 
 - Live network analysis done: matchmaker, region probe, services auth and a full live game connection were captured.
 - Python tools exist for capture, inspection and guest session bootstrap.
-- Rust crate `shellshockers-rs` is being built with protocol buffer, decoder, matchmaker and game modules.
-- Not started: rendering, input, game simulation, menus, full game-mode coverage.
+- Rust crate `shellshockers-rs` joins a live public game: matchmaker region list + ping probes + `gameFound`, binary `joinGame` handshake, `clientReady` + `eventModifier`, 1 s ping loop and live packet decoding.
+- Verified live 2026-12-16: joined Spatula matches as `RustyEgg174`, decoded 1,380 packets from 1,333 frames in 15 s with 0 decode errors and ~21 ms ping.
+- Matchmaker needs browser-like `Origin` and `User-Agent` headers; without them it closes the socket with code 4444.
+- Not started: rendering, input, outgoing movement/combat actions, game simulation, menus, full game-mode coverage.
 
 ## Repo layout
 

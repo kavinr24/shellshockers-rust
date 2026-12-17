@@ -13,6 +13,10 @@ Full protocol notes and research live in the Obsidian vault at `shell-rust-obsid
 - `analysis/` — git-ignored raw captures, downloads, and `session.json`
 - `shell-rust-obsidian/` — Obsidian vault with context and notes
 
+## Current status
+
+Milestone 1 works live: `cargo run -- --session analysis/session.json --seconds 15` joins a public match and decodes ~1,300+ packets with 0 errors. Matchmaker needs browser-like `Origin` + `User-Agent` headers (handled in `matchmaker::connect`). Next: outgoing actions/movement.
+
 ## Commands
 
 ```bash

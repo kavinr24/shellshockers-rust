@@ -17,10 +17,11 @@
 - [x] Matchmaker: region list, ping probes, findGame.
 - [x] Game socket: socketReady → joinGame → gameJoined → clientReady → ping loop.
 - [x] Decode live packets and print player/event summary.
-- [ ] Run live and confirm a full join + decoded traffic (in progress).
+- [x] Run live and confirm a full join + decoded traffic: 1,380 packets from 1,333 frames in 15 s, 0 decode errors, ~21 ms ping (2026-12-16).
 
-## M2 — Movement and player control
+## M2 — Movement and player control (next)
 
+- [ ] Add an action module for outgoing packets (`syncMe`, `requestRespawn`, `keepAlive`, chat).
 - [ ] `syncMe` outgoing packets (position + view + key bits), local prediction basics.
 - [ ] `requestRespawn`, `respawn`, `keepAlive` loop.
 - [ ] Decode all 3 sync samples correctly (identify last byte).

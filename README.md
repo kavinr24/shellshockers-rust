@@ -4,7 +4,9 @@ A Rust desktop-client rewrite of Shell Shockers, built to speak the real live ne
 
 ## Status
 
-Milestone 1: headless Rust network client — guest session → matchmaker → game server handshake → live packet decoding.
+Milestone 1 is working live: headless Rust network client — guest session → matchmaker region pings → `gameFound` → game server handshake (`joinGame`, `clientReady`, `eventModifier`) → 1 s ping loop → live packet decoding.
+
+Verified 2026-12-16: joined public Spatula matches, decoded 1,380 packets from 1,333 frames in 15 s with 0 decode errors (~21 ms ping). Rendering, input and outgoing actions are next.
 
 Research and protocol notes are in the Obsidian vault: `shell-rust-obsidian/` (start at `Welcome.md`).
 Agent/project context for coding tools: `AGENTS.md`.

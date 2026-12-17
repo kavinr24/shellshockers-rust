@@ -68,6 +68,16 @@ Received binary frames by first opcode:
 
 The 2648-byte first post-handshake frame parsed completely as 15 `addPlayer` + 28 `spawnItem` packets (stacked). `syncThem` frames are 33 bytes: 9-byte header + 3 × 8-byte samples.
 
+## Rust client live runs (2026-12-16)
+
+`cargo run -- --session analysis/session.json --seconds 15` using the browser-created guest session:
+
+- Matchmaker pings (uswest closest): uswest 175 ms, useast 503 ms, santiago 909 ms, germany 1005 ms, sydney 1042 ms, singapore 1211 ms.
+- Run 1: `gameFound` id `rust-cost-foil`, map 28, mode 2; joined as player #5 `RustyEgg174` (team 2), saw 12 players. 1,429 frames / 1,496 packets in 20 s, 1 decode error (`pause` 0x0f, since added).
+- Run 2 (after adding `pause`): joined map 68, mode 2 (Spatula). 1,333 frames / 1,380 packets in 15 s, **0 decode errors**, ping ~21 ms. Summary: `syncThem=1156 fire=85 hits=44 deaths=3 respawns=3 spawnItems=29 collects=5 explosions=2 reloads=7 pings=14`.
+- Matchmaker rejected tokio-tungstenite's default upgrade request with close code 4444; adding `Origin: https://shellshock.io` + Chrome `User-Agent` fixed it.
+- Example decoded packets: `metaGameState: team1=15 team2=0 spatula=(35.26,4.00,23.85) controlled_by=255 team=255 extra=47`; `gameJoined: player_id=3 team=2 mode=2 map_idx=68 player_limit=18 owner=false private=false`.
+
 ## Guest session helper
 
 `tools/get_session.py` opens the site in Chrome, clicks `button.play-button`, listens for `playerOutput` on the services WebSocket and saves only `{id, firebaseId, sessionId, session, savedAt}` to `analysis/session.json`. It relies on the real browser solving Turnstile; no bypass.

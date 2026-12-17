@@ -44,6 +44,7 @@ Rust client
 - **Frame decoding:** server frames can stack many packets back to back. The decoder drains a frame in a loop. If an unknown opcode or layout is hit, it returns what it parsed plus an error with offset, so the game loop can warn once and keep going.
 - **Stateful decoder:** `metaGameState` layout depends on the current game mode, so `Decoder` remembers `game_mode` from `gameJoined`.
 - **Session bootstrap stays in a browser:** the first login requires Cloudflare Turnstile. The Python helper uses the real web client in Chrome and saves only `{id, firebaseId, sessionId, session}`. The Rust core stays a plain network client.
+- **Browser-like WebSocket headers:** `matchmaker::connect` adds `Origin: https://shellshock.io` and a normal Chrome `User-Agent`. Without them the matchmaker accepted the handshake but closed with code 4444 before `regionList`.
 
 ## Planned layers
 
