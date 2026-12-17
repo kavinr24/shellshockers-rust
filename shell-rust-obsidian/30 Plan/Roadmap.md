@@ -1,0 +1,52 @@
+# Roadmap
+
+## M0 — Research and tooling (done)
+
+- [x] Open the live game in Chrome and capture HTTP + WebSocket traffic.
+- [x] Map matchmaker JSON (`regionList`, ping probe, `findGame`, `gameFound`).
+- [x] Map services auth and guest session fields.
+- [x] Decode the binary encoding and core game opcodes.
+- [x] Parse a 2,648-byte stacked frame completely (15 addPlayer + 28 spawnItem).
+- [x] Capture tools and guest session helper.
+
+## M1 — Rust headless client joins a live game (current)
+
+- [x] Protocol buffer reader/writer with unit tests.
+- [x] CommCode table and stacked-frame decoder.
+- [x] Session loader.
+- [x] Matchmaker: region list, ping probes, findGame.
+- [x] Game socket: socketReady → joinGame → gameJoined → clientReady → ping loop.
+- [x] Decode live packets and print player/event summary.
+- [ ] Run live and confirm a full join + decoded traffic (in progress).
+
+## M2 — Movement and player control
+
+- [ ] `syncMe` outgoing packets (position + view + key bits), local prediction basics.
+- [ ] `requestRespawn`, `respawn`, `keepAlive` loop.
+- [ ] Decode all 3 sync samples correctly (identify last byte).
+- [ ] Map out `syncAmmo`, `gameAction`, `gameOptions`, `beginShellStreak`, `endShellStreak`.
+
+## M3 — Combat and actions
+
+- [ ] Outgoing `fire`, `swapWeapon`, `reload`, `throwGrenade`, `melee`, `chat`.
+- [ ] Outgoing `switchTeam`, `changeCharacter`, `requestRespawn`.
+- [ ] Full decode for all remaining server packets.
+
+## M4 — World model
+
+- [ ] Entity/state store with server tick buffer.
+- [ ] Items, collectibles, scores, game-mode state (FFA, Teams, Spatula, KOTC).
+- [ ] Map metadata loading.
+
+## M5 — Desktop client
+
+- [ ] Renderer choice and map/asset pipeline.
+- [ ] Input, camera, audio.
+- [ ] Menus, server/region picker, settings.
+- [ ] Embedded/auth flow for sessions (replace the Python helper if possible).
+
+## Risks
+
+- Game updates shift opcodes/layouts; re-capture and update [[Network Protocol]].
+- Turnstile protection: do not bypass; use real browser flow.
+- Rendering assets/maps are a much larger job than the network layer.

@@ -1,0 +1,7 @@
+/target/
+/analysis/raw/
+/analysis/captures/
+/analysis/session.json
+__pycache__/
+*.pyc
+*.har
