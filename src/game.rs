@@ -2,6 +2,7 @@
 
 use crate::assets;
 use crate::buffer::Writer;
+use crate::collision::CollisionGrid;
 use crate::control::{self, KEY_FORWARD, OutgoingSample};
 use crate::live::{LiveStats, SharedLive};
 use crate::input::{ImmediateAction, PlayerInput};
@@ -16,6 +17,7 @@ use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -230,6 +232,7 @@ pub async fn run_game(
         }
     };
     tokio::pin!(sleep);
+    let run_start = Instant::now();
 
     loop {
         tokio::select! {
@@ -301,13 +304,16 @@ pub async fn run_game(
             }
             _ = sync_tick.tick(), if opts.control && joined => {
                 if let Some(shared) = &live {
-                    let next = {
+                    let (next, collision) = {
                         let mut view = shared.lock();
                         let next = view.input.clone();
                         view.input.clear_actions();
-                        next
+                        (next, view.collision.clone())
                     };
                     input = next;
+                    if collision.is_some() {
+                        predictor.collision = collision;
+                    }
                 }
                 if let Some(runner) = script.as_mut() {
                     runner.update(Instant::now(), &mut input);
@@ -460,8 +466,12 @@ pub async fn run_game(
                                         tokio::spawn(async move {
                                             match assets::ensure_map_assets(g.map_idx, &cache_dir).await {
                                                 Ok(dir) => {
+                                                    let collision = crate::mapdata::load_manifest_dir(&dir)
+                                                        .ok()
+                                                        .map(|manifest| Arc::new(CollisionGrid::from_manifest(&manifest)));
                                                     let mut view = shared_assets.lock();
                                                     view.map_dir = Some(dir);
+                                                    view.collision = collision;
                                                     view.status = "Playing".to_string();
                                                 }
                                                 Err(err) => {
@@ -591,8 +601,8 @@ pub async fn run_game(
                                         self_sync_logs += 1;
                                         if self_sync_logs <= 3 || self_sync_logs % 10 == 0 {
                                             glog!(
-                                                "[game] self syncThem #{self_sync_logs} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} keymask=0x{:02x} yaw={:.2} pitch={:.2}",
-                                                s.pos.x, s.pos.y, s.pos.z, s.climbing,
+                                                "[game] self syncThem t={:.2} #{self_sync_logs} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} keymask=0x{:02x} yaw={:.2} pitch={:.2}",
+                                                run_start.elapsed().as_secs_f32(), s.pos.x, s.pos.y, s.pos.z, s.climbing,
                                                 sample.control_keys, sample.keymask, sample.yaw, sample.pitch
                                             );
                                         }
@@ -601,14 +611,14 @@ pub async fn run_game(
                                 Packet::SyncMe(s) => {
                                     if opts.control {
                                         last_server_state_idx = s.server_state_idx;
-                                        predictor.reconcile(s.pos, false);
+                                        predictor.reconcile(s.pos, Some(s.local_state_idx), false);
                                         stats.last_prediction_error = predictor.last_error;
                                         stats.prediction_snaps = predictor.snaps;
                                         ack_logs += 1;
                                         if ack_logs <= 3 || ack_logs % 10 == 0 {
                                             glog!(
-                                                "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{} predErr={:.2}",
-                                                s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store, predictor.last_error
+                                                "[game] syncMe ack t={:.2} local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{} predErr={:.2}",
+                                                run_start.elapsed().as_secs_f32(), s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store, predictor.last_error
                                             );
                                         }
                                     } else {

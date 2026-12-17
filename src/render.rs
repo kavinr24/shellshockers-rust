@@ -5,6 +5,7 @@
 //! draws it in a desktop window with a free-fly camera. The same render core
 //! can draw one frame offscreen to a PNG for checks.
 
+use crate::collision::CollisionGrid;
 use crate::mapdata::{MapLighting, MeshVertex, PrefabGeometry, load_manifest_dir};
 use anyhow::{Context, Result, anyhow, bail};
 use glam::{Mat4, Vec3};
@@ -100,6 +101,8 @@ pub struct SceneData {
     pub center: Vec3,
     /// Spawn marker world positions with their facing yaw (from marker `ry`).
     pub spawns: Vec<(Vec3, f32)>,
+    /// Cell collision grid from the same manifest (used by the live predictor and top-down camera).
+    pub collision: CollisionGrid,
     pub placements_drawn: usize,
     pub missing_kinds: Vec<String>,
 }
@@ -234,6 +237,7 @@ impl SceneData {
         };
         let mut missing_kinds: Vec<String> = missing.into_iter().collect();
         missing_kinds.sort();
+        let collision = CollisionGrid::from_manifest(&manifest);
         Ok(Self {
             name: manifest.name,
             vertices,
@@ -242,6 +246,7 @@ impl SceneData {
             camera_start,
             center: grid_center,
             spawns,
+            collision,
             placements_drawn,
             missing_kinds,
         })
@@ -261,6 +266,7 @@ impl SceneData {
             },
             center: Vec3::ZERO,
             spawns: Vec::new(),
+            collision: CollisionGrid::default(),
             placements_drawn: 0,
             missing_kinds: Vec::new(),
         }
@@ -309,6 +315,7 @@ pub(crate) struct RenderCore {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    sky_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     globals_buffer: wgpu::Buffer,
@@ -410,6 +417,45 @@ impl RenderCore {
             multiview: None,
         });
 
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_sky",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_sky",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+        });
+
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("overlay.wgsl").into()),
@@ -497,6 +543,7 @@ impl RenderCore {
             device,
             queue,
             pipeline,
+            sky_pipeline,
             overlay_pipeline,
             bind_group,
             globals_buffer,
@@ -568,7 +615,7 @@ impl RenderCore {
         self.depth_size = size;
     }
 
-    fn write_globals(&self, camera: &Camera, aspect: f32, fov_y_deg: f32) {
+    fn write_globals(&self, camera: &Camera, aspect: f32, fov_y_deg: f32, topdown: bool) {
         let l = self.lighting;
         let len = (l.sun_dir[0] * l.sun_dir[0]
             + l.sun_dir[1] * l.sun_dir[1]
@@ -595,7 +642,12 @@ impl RenderCore {
             ],
             ambient: [ambient[0], ambient[1], ambient[2], 1.0],
             fog_color: [l.fog_color[0], l.fog_color[1], l.fog_color[2], 1.0],
-            params: [l.fog_density.max(0.0), 0.0, 0.0, 0.0],
+            params: [
+                l.fog_density.max(0.0),
+                if topdown { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&g));
@@ -616,6 +668,7 @@ impl RenderCore {
             camera,
             aspect,
             FOV_Y,
+            false,
             dynamic_vertices,
             dynamic_indices,
             overlay,
@@ -630,11 +683,12 @@ impl RenderCore {
         camera: &Camera,
         aspect: f32,
         fov_y_deg: f32,
+        topdown: bool,
         dynamic_vertices: &[MeshVertex],
         dynamic_indices: &[u32],
         overlay: &[OverlayVertex],
     ) {
-        self.write_globals(camera, aspect, fov_y_deg);
+        self.write_globals(camera, aspect, fov_y_deg, topdown);
         let mut dyn_index_count = 0u32;
         if !dynamic_vertices.is_empty()
             && !dynamic_indices.is_empty()
@@ -688,8 +742,10 @@ impl RenderCore {
                 occlusion_query_set: None,
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.pipeline);
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.index_count, 0, 0..1);

@@ -5,6 +5,7 @@
 
 mod assets;
 mod buffer;
+mod collision;
 mod control;
 mod game;
 mod input;
@@ -48,6 +49,7 @@ OPTIONS:
   --seconds <n>        How long to stay in the game (default: 20; with --play: until Esc)
   --play               Playable terminal mode: keyboard, HUD, radar, chat, scoreboard
   --play3d             3D desktop game window (live network, mouse look, HUD)
+  --topdown            Start the 3D window in top-down camera mode (implies --play3d)
   --control            Respawn and send live syncMe movement packets
   --move               Hold forward (W) while alive (implies --control)
   --yaw <radians>      View yaw for control packets (default: 0)
@@ -59,6 +61,11 @@ OPTIONS:
   --dump-state <path>  Write the final world model JSON snapshot to this path
   --list-regions       Only fetch and ping regions, then exit
   -h, --help           Show this help
+
+3D CONTROLS (--play3d):
+  Click window to capture the mouse. W A S D move, Space jump/respawn, LMB/J fire,
+  R reload, E/1/2 swap, Q grenade, F melee, V hold scope, M toggle top-down view,
+  Tab hold scoreboard, Enter chat, Esc release mouse then close window.
 
 PLAY CONTROLS (--play):
   W A S D move, Space jump, V scope, J hold fire, R reload, E swap weapon,
@@ -86,6 +93,7 @@ struct Args {
     seconds: Option<u64>,
     play: bool,
     play3d: bool,
+    topdown: bool,
     hide_badge: bool,
     dump_state: Option<PathBuf>,
     list_regions: bool,
@@ -115,6 +123,7 @@ impl Default for Args {
             seconds: None,
             play: false,
             play3d: false,
+            topdown: false,
             hide_badge: false,
             dump_state: None,
             list_regions: false,
@@ -190,6 +199,11 @@ fn parse_args() -> Result<Args> {
             }
             "--play3d" => {
                 parsed.play3d = true;
+                parsed.control = true;
+            }
+            "--topdown" => {
+                parsed.play3d = true;
+                parsed.topdown = true;
                 parsed.control = true;
             }
             "--control" => parsed.control = true,
@@ -380,7 +394,7 @@ async fn run(args: Args) -> Result<()> {
             }
             result
         });
-        let view_result = liveview::run_live_viewer(live.clone());
+        let view_result = liveview::run_live_viewer(live.clone(), args.topdown);
         live.lock().quit = true;
         view_result?;
         let stats_result = tokio::select! {

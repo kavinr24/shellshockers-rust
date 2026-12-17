@@ -4,6 +4,7 @@
 //! from `live::SharedLive`, writes mouse/keyboard input back, and draws the
 //! map, player eggs, items, shots, and a 2D pixel-font HUD.
 
+use crate::collision::CollisionGrid;
 use crate::control::{
     KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SCOPE,
 };
@@ -27,7 +28,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 const MOUSE_SENSITIVITY: f32 = 0.0023;
-const EYE_HEIGHT: f32 = 0.55;
+/// Eye height above the player's egg centre (`pos.y` is the egg centre).
+const EYE_HEIGHT: f32 = 0.22;
 
 #[derive(Debug, Clone)]
 struct Snapshot {
@@ -464,6 +466,8 @@ struct LiveWindow {
     map_load_error: Option<String>,
     scene_loaded: bool,
     scene_name: String,
+    collision: Option<Arc<CollisionGrid>>,
+    topdown: bool,
     scene_spawn: Camera,
     map_center: Vec3,
     map_spawns: Vec<(Vec3, f32)>,
@@ -489,7 +493,7 @@ struct LiveWindow {
 }
 
 impl LiveWindow {
-    fn new(event_loop: &ActiveEventLoop, live: SharedLive) -> Result<Self> {
+    fn new(event_loop: &ActiveEventLoop, live: SharedLive, start_topdown: bool) -> Result<Self> {
         let window = Arc::new(
             event_loop
                 .create_window(
@@ -547,6 +551,8 @@ impl LiveWindow {
             map_load_error: None,
             scene_loaded: false,
             scene_name: String::new(),
+            collision: None,
+            topdown: start_topdown,
             scene_spawn: spawn,
             map_center: Vec3::ZERO,
             map_spawns: Vec::new(),
@@ -654,7 +660,7 @@ impl LiveWindow {
             if self.keys.contains(&KeyCode::Space) {
                 keys |= KEY_JUMP;
             }
-            if self.keys.contains(&KeyCode::KeyV) {
+            if self.keys.contains(&KeyCode::KeyV) && !self.topdown {
                 keys |= KEY_SCOPE;
             }
         }
@@ -696,6 +702,7 @@ impl LiveWindow {
                 self.scene_spawn = scene.camera_start;
                 self.map_center = scene.center;
                 self.map_spawns = scene.spawns.clone();
+                self.collision = Some(Arc::new(scene.collision.clone()));
                 self.core.set_scene(&scene);
                 self.loaded_map_dir = Some(dir);
                 self.scene_loaded = true;
@@ -724,12 +731,13 @@ impl LiveWindow {
         vertices: &mut Vec<MeshVertex>,
         indices: &mut Vec<u32>,
     ) {
-        let scoped = self.keys.contains(&KeyCode::KeyV)
+        let scoped = !self.topdown
+            && self.keys.contains(&KeyCode::KeyV)
             && snap.joined
             && snap.alive
             && self.captured
             && !self.chat_active;
-        if snap.joined && snap.alive && self.scene_loaded && !scoped {
+        if snap.joined && snap.alive && self.scene_loaded && !scoped && !self.topdown {
             let firing = self.mouse_fire || self.keys.contains(&KeyCode::KeyJ);
             let moving = self.keys.iter().any(|code| {
                 matches!(
@@ -764,12 +772,24 @@ impl LiveWindow {
             );
         }
         for (id, player) in &snap.world.players {
-            if Some(*id) == snap.my_id || !player.alive || !player.playing {
+            let is_me = Some(*id) == snap.my_id;
+            if !player.alive || !player.playing {
                 continue;
             }
-            let center = net_vec(player.pos) + Vec3::new(0.0, 0.05, 0.0);
+            // In first person the local egg is the camera; in top-down mode
+            // it is drawn as a visible character at the predicted position.
+            if is_me && (!self.topdown || !snap.predicted_ready) {
+                continue;
+            }
+            let center = if is_me {
+                snap.predicted
+            } else {
+                net_vec(player.pos)
+            };
+            let yaw = if is_me { self.yaw } else { player.yaw };
             let scale_factor = (player.scale as f32 / 100.0).clamp(0.5, 2.0);
-            let body_scale = Vec3::new(0.42, 0.58, 0.42) * scale_factor;
+            // Player Y is the egg centre; bottom rests on the cell below.
+            let body_scale = Vec3::new(0.42, 0.48, 0.42) * scale_factor;
             append_template(
                 vertices,
                 indices,
@@ -777,9 +797,9 @@ impl LiveWindow {
                 Mat4::from_scale_rotation_translation(body_scale, Quat::IDENTITY, center),
                 team_color(player.team, player.id),
             );
-            let forward = Vec3::new(-player.yaw.sin(), 0.0, -player.yaw.cos());
-            let beak_xform = Mat4::from_translation(center + forward * 0.38 + Vec3::new(0.0, -0.06, 0.0))
-                * Mat4::from_rotation_y(player.yaw)
+            let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+            let beak_xform = Mat4::from_translation(center + forward * 0.36 + Vec3::new(0.0, -0.05, 0.0))
+                * Mat4::from_rotation_y(yaw)
                 * Mat4::from_scale(Vec3::new(0.14, 0.10, 0.24));
             append_template(
                 vertices,
@@ -789,8 +809,8 @@ impl LiveWindow {
                 [1.0, 0.42, 0.04, 1.0],
             );
             // Simple gun barrel along the view direction.
-            let gun_xform = Mat4::from_translation(center + forward * 0.5 + Vec3::new(0.0, 0.04, 0.0))
-                * Mat4::from_rotation_y(player.yaw)
+            let gun_xform = Mat4::from_translation(center + forward * 0.46 + Vec3::new(0.0, 0.06, 0.0))
+                * Mat4::from_rotation_y(yaw)
                 * Mat4::from_scale(Vec3::new(0.09, 0.10, 0.55));
             append_template(
                 vertices,
@@ -799,6 +819,32 @@ impl LiveWindow {
                 gun_xform,
                 [0.12, 0.13, 0.16, 1.0],
             );
+            if is_me && self.topdown {
+                // Bright base marker and forward aim dots for the local egg.
+                let base_y = center.y - 0.47;
+                append_template(
+                    vertices,
+                    indices,
+                    &self.cube,
+                    Mat4::from_translation(Vec3::new(center.x, base_y, center.z))
+                        * Mat4::from_scale(Vec3::new(0.92, 0.035, 0.92)),
+                    [1.0, 0.84, 0.18, 1.0],
+                );
+                for step in 1..=5 {
+                    let pos = center
+                        + forward * (0.75 + step as f32 * 0.6)
+                        + Vec3::new(0.0, 0.03 - 0.48, 0.0);
+                    append_template(
+                        vertices,
+                        indices,
+                        &self.cube,
+                        Mat4::from_translation(pos)
+                            * Mat4::from_rotation_y(yaw)
+                            * Mat4::from_scale(Vec3::new(0.12, 0.025, 0.30)),
+                        [1.0, 0.86, 0.24, 1.0],
+                    );
+                }
+            }
         }
 
         for (id, item) in &snap.world.items {
@@ -899,7 +945,8 @@ impl LiveWindow {
         let local = snap.world.local();
         let scoreboard_open =
             self.keys.contains(&KeyCode::Tab) && snap.joined && !self.chat_active;
-        let scoped = self.keys.contains(&KeyCode::KeyV)
+        let scoped = !self.topdown
+            && self.keys.contains(&KeyCode::KeyV)
             && snap.joined
             && snap.alive
             && self.captured
@@ -954,10 +1001,18 @@ impl LiveWindow {
         if self.scene_loaded {
             let vp = camera.view_proj(aspect);
             for (id, player) in &snap.world.players {
-                if Some(*id) == snap.my_id || !player.alive || !player.playing {
+                let is_me = Some(*id) == snap.my_id;
+                if !player.alive || !player.playing {
                     continue;
                 }
-                let head = net_vec(player.pos) + Vec3::new(0.0, 0.95, 0.0);
+                if is_me && (!self.topdown || !snap.predicted_ready) {
+                    continue;
+                }
+                let head = if is_me {
+                    snap.predicted + Vec3::new(0.0, 0.72, 0.0)
+                } else {
+                    net_vec(player.pos) + Vec3::new(0.0, 0.78, 0.0)
+                };
                 let clip = vp * Vec4::new(head.x, head.y, head.z, 1.0);
                 if clip.w <= 0.1 {
                     continue;
@@ -974,15 +1029,18 @@ impl LiveWindow {
                 }
                 let sx = (nx * 0.5 + 0.5) * width;
                 let sy = (1.0 - (ny * 0.5 + 0.5)) * height;
-                let mut color = team_color(player.team, player.id);
+                let mut color = if is_me {
+                    [1.0, 0.86, 0.24, 1.0]
+                } else {
+                    team_color(player.team, player.id)
+                };
                 color[3] = 1.0;
-                overlay.text_centered(
-                    &player.display_name(),
-                    sx,
-                    sy - 7.0 * fs,
-                    fs * 0.85,
-                    color,
-                );
+                let label = if is_me {
+                    "YOU".to_string()
+                } else {
+                    player.display_name()
+                };
+                overlay.text_centered(&label, sx, sy - 7.0 * fs, fs * 0.85, color);
             }
         }
 
@@ -1029,7 +1087,14 @@ impl LiveWindow {
             } else {
                 self.scene_name.to_ascii_uppercase()
             };
-            overlay.text(&format!("{mode}  |  {map_name}"), 20.0 * u, 16.0 * u, fs, white);
+            let view_tag = if self.topdown { "  |  TOP-DOWN [M]" } else { "" };
+            overlay.text(
+                &format!("{mode}  |  {map_name}{view_tag}"),
+                20.0 * u,
+                16.0 * u,
+                fs,
+                white,
+            );
             let score = format!(
                 "BLUE {}    RED {}",
                 snap.world.team1, snap.world.team2
@@ -1122,7 +1187,7 @@ impl LiveWindow {
 
             if self.captured && !self.chat_active {
                 overlay.text_centered(
-                    "WASD MOVE  SPACE JUMP  LMB/J FIRE  R RELOAD  E SWAP  Q GRENADE  F MELEE  TAB SCORES  ENTER CHAT  ESC MENU",
+                    "WASD MOVE  SPACE JUMP  LMB/J FIRE  R RELOAD  E SWAP  Q GRENADE  F MELEE  V SCOPE  M VIEW  TAB SCORES  ENTER CHAT",
                     cx,
                     height - 20.0 * u,
                     fs * 0.72,
@@ -1282,7 +1347,7 @@ impl LiveWindow {
                 dim,
             );
             overlay.text_centered(
-                "R RELOAD  E SWAP  Q GRENADE  F MELEE  TAB SCORES  ENTER CHAT  ESC RELEASE",
+                "R RELOAD  E SWAP  Q GRENADE  F MELEE  M VIEW  TAB SCORES  ENTER CHAT  ESC RELEASE",
                 cx,
                 cy + 18.0 * u,
                 fs * 0.9,
@@ -1409,10 +1474,11 @@ impl LiveWindow {
                     self.cam_initialized = true;
                 } else {
                     let diff = target - self.cam_pos;
-                    if diff.length() > 3.0 {
+                    if diff.length() > 2.5 {
                         self.cam_pos = target;
                     } else {
-                        self.cam_pos += diff * 0.45;
+                        let follow = 1.0 - (-22.0 * dt).exp();
+                        self.cam_pos += diff * follow;
                     }
                 }
             } else if !self.cam_initialized {
@@ -1424,10 +1490,26 @@ impl LiveWindow {
         }
         self.was_alive = snap.alive;
 
-        let camera = Camera {
-            pos: self.cam_pos + Vec3::new(0.0, EYE_HEIGHT, 0.0),
-            yaw: self.yaw,
-            pitch: self.pitch,
+        let camera = if self.topdown {
+            // Over-the-shoulder top-down camera: above and behind the egg,
+            // aimed down at a point just ahead of the player.
+            let forward_flat = Vec3::new(-self.yaw.sin(), 0.0, -self.yaw.cos());
+            let cam_back = 3.2;
+            let cam_up = 8.2;
+            let aim_ahead = 1.1;
+            let pos = self.cam_pos + Vec3::new(0.0, cam_up, 0.0) - forward_flat * cam_back;
+            let pitch = -(cam_up - 0.25).atan2(cam_back + aim_ahead);
+            Camera {
+                pos,
+                yaw: self.yaw,
+                pitch,
+            }
+        } else {
+            Camera {
+                pos: self.cam_pos + Vec3::new(0.0, EYE_HEIGHT, 0.0),
+                yaw: self.yaw,
+                pitch: self.pitch,
+            }
         };
         let width = self.config.width.max(1) as f32;
         let height = self.config.height.max(1) as f32;
@@ -1454,17 +1536,19 @@ impl LiveWindow {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let scoped = self.keys.contains(&KeyCode::KeyV)
+        let scoped = !self.topdown
+            && self.keys.contains(&KeyCode::KeyV)
             && snap.joined
             && snap.alive
             && self.captured
             && !self.chat_active;
-        let fov = if scoped { 35.0 } else { 70.0 };
+        let fov = if scoped { 35.0 } else if self.topdown { 58.0 } else { 70.0 };
         self.core.render_scene_fov(
             &view,
             &camera,
             aspect,
             fov,
+            self.topdown,
             &dynamic_vertices,
             &dynamic_indices,
             &overlay.vertices,
@@ -1493,6 +1577,7 @@ fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
 
 struct LiveApp {
     live: SharedLive,
+    start_topdown: bool,
     state: Option<LiveWindow>,
 }
 
@@ -1501,7 +1586,7 @@ impl ApplicationHandler for LiveApp {
         if self.state.is_some() {
             return;
         }
-        match LiveWindow::new(event_loop, self.live.clone()) {
+        match LiveWindow::new(event_loop, self.live.clone(), self.start_topdown) {
             Ok(state) => {
                 println!("[live] window open; click to capture mouse, Esc releases, close window to quit");
                 state.window.request_redraw();
@@ -1599,6 +1684,15 @@ impl ApplicationHandler for LiveApp {
                         }
                         return;
                     }
+                    if code == KeyCode::KeyM && !event.repeat {
+                        state.topdown = !state.topdown;
+                        state.pitch = 0.0;
+                        println!(
+                            "[live] camera: {}",
+                            if state.topdown { "top-down" } else { "first-person" }
+                        );
+                        return;
+                    }
                     if code == KeyCode::Enter && !event.repeat && !state.captured {
                         // Allow chat from the paused state too.
                         state.chat_active = true;
@@ -1662,8 +1756,13 @@ impl ApplicationHandler for LiveApp {
         if let DeviceEvent::MouseMotion { delta } = event {
             if state.captured && !state.chat_active {
                 state.yaw -= delta.0 as f32 * MOUSE_SENSITIVITY;
-                state.pitch =
-                    (state.pitch - delta.1 as f32 * MOUSE_SENSITIVITY).clamp(-1.5, 1.5);
+                if state.topdown {
+                    // Top-down aims along the horizontal plane only.
+                    state.pitch = 0.0;
+                } else {
+                    state.pitch =
+                        (state.pitch - delta.1 as f32 * MOUSE_SENSITIVITY).clamp(-1.5, 1.5);
+                }
             }
         }
     }
@@ -1683,10 +1782,15 @@ impl ApplicationHandler for LiveApp {
 }
 
 /// Open the live 3D game window. Returns when the user closes it (or presses
-/// Esc while the cursor is not captured).
-pub fn run_live_viewer(live: SharedLive) -> Result<()> {
+/// Esc while the cursor is not captured). `start_topdown` selects the
+/// over-the-shoulder top-down camera at launch; `M` toggles it in-game.
+pub fn run_live_viewer(live: SharedLive, start_topdown: bool) -> Result<()> {
     let event_loop = EventLoop::new().context("failed to create event loop")?;
-    let mut app = LiveApp { live, state: None };
+    let mut app = LiveApp {
+        live,
+        start_topdown,
+        state: None,
+    };
     event_loop.run_app(&mut app).context("event loop failed")?;
     Ok(())
 }

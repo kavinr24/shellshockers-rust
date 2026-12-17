@@ -4,6 +4,7 @@
 //! reads snapshots and writes the local input state (view angles, held keys,
 //! queued actions).
 
+use crate::collision::CollisionGrid;
 use crate::input::PlayerInput;
 use crate::protocol::Vec3;
 use crate::world::World;
@@ -40,6 +41,8 @@ pub struct LiveView {
     pub map_idx: Option<u8>,
     pub map_dir: Option<PathBuf>,
     pub map_error: Option<String>,
+    /// Collision grid built from the live manifest once assets load.
+    pub collision: Option<Arc<CollisionGrid>>,
     pub status: String,
     pub finished: bool,
     pub error: Option<String>,
@@ -61,6 +64,7 @@ impl Default for LiveView {
             map_idx: None,
             map_dir: None,
             map_error: None,
+            collision: None,
             status: "Connecting to game server...".to_string(),
             finished: false,
             error: None,

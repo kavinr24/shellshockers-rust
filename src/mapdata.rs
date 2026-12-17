@@ -555,6 +555,7 @@ struct RawPrimitive {
     normals: Vec<[f32; 3]>,
     colors: Vec<[f32; 4]>,
     indices: Vec<u32>,
+    has_color: bool,
 }
 
 fn accessor_components(kind: &str) -> Result<usize> {
@@ -693,6 +694,7 @@ fn decode_raw_primitive(root: &GltfRoot, bin: &[u8], prim: &GltfPrimitive) -> Re
         }
         None => vec![[0.0, 1.0, 0.0]; positions.len()],
     };
+    let has_color = prim.attributes.contains_key("COLOR_0");
     let colors = match prim.attributes.get("COLOR_0") {
         Some(&idx) => {
             let acc = &root.accessors[idx];
@@ -705,7 +707,7 @@ fn decode_raw_primitive(root: &GltfRoot, bin: &[u8], prim: &GltfPrimitive) -> Re
                 })
                 .collect()
         }
-        None => vec![[1.0, 1.0, 1.0, 1.0]; positions.len()],
+        None => vec![[0.42, 0.42, 0.42, 1.0]; positions.len()],
     };
     if normals.len() != count || colors.len() != count {
         bail!("primitive attribute counts disagree: pos={count} nrm={} col={}", normals.len(), colors.len());
@@ -719,6 +721,7 @@ fn decode_raw_primitive(root: &GltfRoot, bin: &[u8], prim: &GltfPrimitive) -> Re
         normals,
         colors,
         indices,
+        has_color,
     }))
 }
 
@@ -752,6 +755,18 @@ fn append_prefab_node(
         bail!("prefab {:?} references missing node {idx}", mesh.name);
     };
     let world = parent * node_local_matrix(node);
+    // Child meshes without vertex colors are collision hulls in the live GLB.
+    // They are not visible art, so do not bake them into the rendered prefab.
+    if depth > 0 {
+        if let Some(mesh_idx) = node.mesh {
+            let only_collider = raw_meshes
+                .get(mesh_idx)
+                .is_some_and(|prims| prims.iter().all(|p| !p.has_color));
+            if only_collider {
+                return Ok(());
+            }
+        }
+    }
     if let Some(mesh_idx) = node.mesh {
         if let Some(prims) = raw_meshes.get(mesh_idx) {
             for prim in prims {
