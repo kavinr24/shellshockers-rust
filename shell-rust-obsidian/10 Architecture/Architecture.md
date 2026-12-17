@@ -41,9 +41,14 @@ Rust client
 | `src/script.rs` | `ScriptRunner`: timed live scripts (`wait`, `respawn`, `hold`, `fire`, `yaw`, `swap`, `grenade`, `melee`, `chat`, ...) |
 | `src/terminal.rs` | Playable terminal mode: crossterm raw screen, HUD, radar, scoreboard, feed, chat input, key mapping; pure `render_frame` and `handle_key` tests |
 | `src/maps.rs` | Generated live map catalog (116 entries) from `var oi=[...]`; `gameJoined.map_idx` lookup, `--list-maps` table |
-| `src/mapdata.rs` | Renderer groundwork: parses live map manifest JSON (placements, spawns, extents) and `models/map.glb` prefab library (names, bounds, vertices/tris); `--inspect-map-dir` |
-| `src/game.rs` | Game socket connect, handshake, ping/keepAlive loop, input script/terminal integration, manual action send, prediction reconcile, packet logging/stats |
-| `src/main.rs` | Small CLI (`--play`, `--script`, `--control`, `--move`, `--keepalive`, ...), wires the flow together |
+| `src/mapdata.rs` | Live map manifest parser (placements, spawns, extents, lighting) and GLB prefab geometry decoder (`PrefabMesh`, `PrefabLibrary::parse_glb`); `--inspect-map-dir` |
+| `src/assets.rs` | Runtime HTTPS client (`tokio-rustls`, `webpki-roots`): downloads and caches map manifest JSON and locates shared `models/map.glb` under `analysis/maps/` |
+| `src/render.rs` | wgpu renderer core: static map instancing + vertex-colour lighting/fog shader, dynamic mesh pipeline (`render_scene`), overlay quad pipeline; offline viewer, offscreen screenshot, `open_spawn_yaw` |
+| `src/scene.wgsl`, `src/overlay.wgsl` | Map/dynamic lit shader and HUD overlay shader |
+| `src/live.rs` | `SharedLive`, `LiveView`, `LiveStats` shared between network task and 3D window |
+| `src/liveview.rs` | Live 3D winit/wgpu window: mouse capture, WASD/actions, camera smoothing, remote eggs/items/tracers/explosions, first-person viewmodel, bitmap-font HUD, scoreboard, chat, death/disconnect panels |
+| `src/game.rs` | Game socket connect, handshake, ping/keepAlive loop, input script/terminal/3D integration, shared state + motion sync, map asset fetch, manual actions, prediction reconcile, packet stats |
+| `src/main.rs` | CLI (`--play`, `--play3d`, `--render`, `--screenshot`, `--camera`, `--script`, `--control`, `--move`, ...), wires network task and window together |
 
 ## Design decisions
 
@@ -56,23 +61,27 @@ Rust client
 - **Play mode on crossterm:** `--play` enters raw mode + alternate screen, polls keys every 50 ms inside the Tokio select loop, redraws a padded full frame, and restores the terminal on `Drop`. Logs are suppressed in play mode with a module `LOGGING` flag so they do not corrupt the screen.
 - **SyncMe active slot:** server acks report ammo for the active slot and do not echo our own swap; `World::pending_swap` waits two acks before switching slot.
 - **MetaGameState Spatula length:** parser reads 12 payload bytes; leftover `0x2f` in 14-byte frames is parsed as a separate packet.
+- **Native 3D client:** Tokio network task and winit/wgpu window run side by side; `SharedLive` (Mutex) carries `LiveView` snapshots one way and queued actions/inputs the other. Static map = manifest placements instanced from shared `models/map.glb` prefabs into one mesh; dynamic entities and viewmodel use a second mesh rebuilt per frame; HUD is drawn as overlay quads with a built-in 5×7 bitmap font. See [[Live 3D Client]].
+- **Spawn facing:** manifest `ry` alone can face a wall, so initial camera yaw uses `open_spawn_yaw` (checks solid cells 1–3 ahead, prefers toward map centre).
+- **Runtime asset cache:** `analysis/maps/<idx>_<filename>/` for downloaded manifests, reusing any cached folder's `map.glb` as the shared kit; legacy `analysis/maps/map<idx>/` is also read.
 
 ## Layer status
 
 1. **Network core** (done): live join, decode, ping, keepAlive, all core outgoing actions.
 2. **World model** (done for live play): players, ammo, items, feed, mode state, map lookup; JSON snapshot.
-3. **Input/controller** (done for terminal): keyboard bits, view arrows, script runner, actions; local prediction (dead reckoning). Mouse aim waits for the renderer.
-4. **Playable terminal client** (alpha done): HUD, radar, scoreboard, chat, controls. See [[Playable Terminal Client]].
-5. **Render/audio** (next): live engine uses WASM + `models/map.glb` (1,047-prefab kit) + map JSON placements/lightmap; wgpu candidate. `tools/map_assets.py` downloads assets and `src/mapdata.rs` parses them. See [[Live Engine and WASM]].
-6. **Desktop UI** (planned): server browser, settings, account/services (friends, loadout, shop), embedded auth flow.
+3. **Input/controller** (done for terminal and 3D): keyboard bits, mouse look/fire, view state, script runner, actions; local prediction (dead reckoning, no map collision yet).
+4. **Playable terminal client** (alpha done, fallback): HUD, radar, scoreboard, chat, controls. See [[Playable Terminal Client]].
+5. **Native 3D client** (live alpha done): wgpu 0.20 + winit 0.30 window, live manifest/GLB map rendering, instanced prefabs, vertex-colour lighting/fog, remote players/items/beams/explosions, first-person Gun viewmodel, HUD/scoreboard/chat, mouse capture, runtime map download. See [[Live 3D Client]].
+6. **Direct replica polish** (next): map collision/physics, real models (`models/egg.glb`, weapon viewmodels), lightmap/skybox, audio, menus/server browser, account/loadout, embedded auth.
 
 ## Open questions
 
-- Which renderer/engine to use for maps and models (wgpu/custom vs. an engine).
-- How to load map geometry and assets (client map files/WASM engine assets).
+- Lightmap format and how the live engine combines lightmap, skybox and vertex colour for exact map visuals.
+- How to load `models/egg.glb` and weapon/item models with their textures, and what animations the live engine plays.
+- How close local physics/collision must be to the live server to avoid rubber-banding near walls.
 - Whether/when to embed a browser auth flow inside the desktop app instead of the Python helper.
 - Handling game updates: pin protocol notes and add a quick capture check when packets stop decoding.
 
 ## Linked notes
 
-[[Project Context]] · [[Network Protocol]] · [[Input and Prediction]] · [[Playable Terminal Client]] · [[Map Catalog]] · [[Wire Captures]] · [[Live Engine and WASM]] · [[Roadmap]]
+[[Live 3D Client]] · [[Project Context]] · [[Network Protocol]] · [[Input and Prediction]] · [[Playable Terminal Client]] · [[Map Catalog]] · [[Wire Captures]] · [[Live Engine and WASM]] · [[Roadmap]]

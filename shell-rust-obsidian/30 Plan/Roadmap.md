@@ -32,12 +32,12 @@
 - [x] KeepAlive timer (optional `--keepalive`, default 5 s in `--play`) and chat action.
 - [x] Decode `syncMe` ack ammo, `syncAmmo`-related active-slot behavior, `gameAction`, `gameOptions`, shell streaks, `hitMeHardBoiled`.
 
-## M2.5 — Playable terminal alpha (done, needs manual TTY check)
+## M2.5 — Playable terminal alpha (done, fallback)
 
 - [x] `--play` mode with crossterm raw screen, HUD, radar, scoreboard, feed, chat input, keyboard controls.
 - [x] Manual respawn after death, auto-respawn on join, local chat echo, 80-char chat limit.
 - [x] Pure `render_frame`/`handle_key` tests and live headless checks of all actions.
-- [ ] Manually run `--play` in a real terminal and check layout, key release, colors/readability, chat input.
+- [x] User tested movement and look in Windows Terminal: keys moved/looked and stopped on release (full HUD/chat not reviewed; client now focuses on the native 3D window).
 
 ## M3 — Combat and actions (done for live protocol)
 
@@ -55,17 +55,23 @@
 - [x] JSON `--dump-state` snapshot.
 - [x] Live map catalog (`src/maps.rs`, 116 entries) + `World::map_info()`, HUD/log map names.
 - [x] Map asset fetcher (`tools/map_assets.py`) and Rust parsers (`src/mapdata.rs`) for manifest placements and `models/map.glb` prefab kit; live-verified on map 64.
-- [ ] Server tick buffer / entity interpolation (only needed for smooth 3D rendering).
-
-## M5 — Desktop client (next)
-
+- [ ] Server tick buffer / entity interpolation for smooth remote-player motion.
 - [x] Inspect map triple (`maps/mudGulchc.json`, `models/map.glb`, `maps/mudGulchc.lightmap`): 45 prefab keys / 1,022 placements; GLB 1,047 prefabs, 172,939 verts, 103,479 tris; unit-cell prefab bounds; world pos = cell centre `(x+0.5, y, z+0.5)`.
-- [ ] Decode lightmap format / vertex-color lighting; inspect `build_map_mesh` and `game_map_overview`.
-- [ ] Renderer choice and map/asset pipeline (wgpu candidate; see [[Live Engine and WASM]]).
-- [ ] Minimal 3D map viewer + free camera (load `mapdata` + GLB buffers, instance placements of map 64); then wire players/items/tracers from `World`.
-- [ ] Mouse aim/capture, camera, audio.
-- [ ] Menus, server/region/map picker, settings.
+- [x] GLB geometry decoder in Rust (POSITION/NORMAL/COLOR_0/indices + node transforms) and manifest lighting parser (`sun`, `ambient`, `fog`, `render`).
+- [x] wgpu 0.20 + winit 0.30 renderer, offline map viewer, offscreen screenshot mode (`--render`, `--screenshot`, `--camera`).
+- [x] Live 3D window (`--play3d`): runtime map asset fetch/cache, static instanced map (map 64 = 886 prefabs, 152,804 verts, 92,856 tris), dynamic mesh, HUD bitmap font, mouse capture, WASD/actions, camera smoothing, spawn facing.
+- [x] Live 3D verification: private map 64 movement/fire/reload/clean quit; public Teams game with 13 players, scoreboard, name tags, death overlay; uncached map 59 manifest download (1,026 prefabs, 510,259 verts, 302,417 tris).
+- [x] First-person EggK-47 viewmodel (camera-space boxes, recoil, bob) and refined scoreboard columns.
+- [ ] Decode lightmap format and skybox textures; apply full lighting/AO.
+- [ ] Local map collision/physics (walls, jump arc) to avoid server snaps.
+- [ ] Real player/weapon/item models (`models/egg.glb`), animations, grenades, hit markers, scope zoom.
+- [ ] Audio (gunshots, footsteps, UI).
+- [ ] Main menu, server/region/map picker, settings, account/loadout UI.
 - [ ] Embedded/auth flow for sessions (replace the Python helper if possible).
+
+## M5 — Desktop client (in progress)
+
+See [[Live 3D Client]] for the current alpha, controls, architecture and known gaps.
 
 ## Recent commits
 
@@ -79,6 +85,10 @@
 - `a4c930c` Handle requestGameOptions and answer with default gameOptions
 - `a3245ef` Add live map asset inspector for manifest, lightmap, and GLB prefabs
 - `d354021` Parse live map manifests and GLB prefab library in Rust
+- `28fc887` Decode live GLB prefab geometry and manifest lighting
+- `532e4c4` Add wgpu 3D map viewer with offscreen screenshot mode
+- `3bd4851` Add live 3D game window with mouse look, HUD, and live map assets
+- `1b22a48` Add first-person weapon viewmodel and refine scoreboard HUD
 
 ## Risks
 

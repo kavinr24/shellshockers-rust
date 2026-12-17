@@ -1,6 +1,6 @@
 # Playable Terminal Client
 
-Status (2026-12-16): **playable terminal alpha** in `src/terminal.rs` (commit `250a446`). It joins a live match, auto-respawns once, and lets a player move, look, fire, reload, swap weapons, throw grenades, melee, pause, chat, read the HUD/radar/scoreboard, and respawn after death with the keyboard.
+Status (2026-12-16): **playable terminal alpha / fallback** in `src/terminal.rs` (commit `250a446`). It joins a live match, auto-respawns once, and lets a player move, look, fire, reload, swap weapons, throw grenades, melee, pause, chat, read the HUD/radar/scoreboard, and respawn after death with the keyboard. The main client is now the native 3D window: see [[Live 3D Client]].
 
 ## Run
 
@@ -52,7 +52,7 @@ Chat is capped at 80 characters and adds `You: <text>` to the local feed before 
 ## What is verified and what is not
 
 - Verified: `cargo test` (44 tests at this milestone), live headless movement/script runs (0 decode errors), live script actions including respawn, reload, swap, grenade (own server broadcast observed), melee, chat request and keepAlive, live map name lookup.
-- **Not yet visually verified:** no interactive terminal session of `--play` has been viewed in this environment. Rendering, key feel, TTY size behavior, terminal key-release behavior and chat typing need a manual run in a real terminal.
+- **User manual check (Windows Terminal):** movement and look keys worked and stopped when released. Full HUD layout, chat typing and resize behavior were not fully reviewed; the project focus moved to the native 3D window.
 
 ## Limitations / next steps
 

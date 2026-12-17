@@ -30,19 +30,21 @@ Rendering, input, physics and UI come after the network layer is reliable.
 - Rust crate `shellshockers-rs` joins a live public game: matchmaker region list + ping probes + `gameFound`, binary `joinGame` handshake, `clientReady` + `eventModifier`, 1 s ping loop and live packet decoding.
 - Active control milestone works live: `requestRespawn`, live 1.2 `coords` view encoder, 30 Hz `syncMe` samples (10 Hz sends), server `syncMe` acks and `syncThem` movement are decoded and logged.
 - Action coverage works live: outgoing `swapWeapon`, `reload`, `melee`, `throwGrenade`, `chat`, `pause`, `switchTeam`, `changeCharacter`, `keepAlive`; incoming melee, swap, grenade, chat, streaks, balance, hitMeHardBoiled, all four `metaGameState` variants. `src/world.rs` builds a live world model and JSON snapshot (`--dump-state`).
-- **Playable terminal alpha** (`--play`): crossterm raw-mode screen with HUD, radar, scoreboard, feed, chat, keyboard movement/look/fire/reload/swap/grenade/melee/pause/respawn. Logic is unit tested (44 tests) and underlying actions are live verified by scripts; the actual interactive terminal screen has not yet been visually checked by the author.
+- **Playable terminal alpha** (`--play`): crossterm raw-mode HUD/radar/scoreboard/chat. The user tested movement and look on Windows Terminal — keys worked and stopped on release. It stays as a fallback; the main path is now the native 3D client.
+- **Live 3D alpha** (`--play3d`): native wgpu + winit window that joins a live game, renders the live map from manifest + `models/map.glb` prefabs with vertex-colour lighting and fog, remote eggs/name tags, items, beams, explosions, first-person EggK-47 viewmodel, crosshair, HP/shield/ammo HUD, kill feed, chat input, Tab scoreboard, death overlay and mouse capture. See [[Live 3D Client]].
+- Live 3D verification: private map 64 (Mud Gulch Eggsmas) moved, fired 11–12 shots, reload queued, HUD showed ammo/HP/ping/FPS, clean Esc quit with 0 decode errors; public Teams game on map 64 (13 players, scoreboard, name tags, death overlay, 0 decode errors); uncached map 59 (Maze Runner Eggsmas) manifest downloaded at runtime and loaded 1,026 prefabs / 302,417 triangles. Offline `--render` + `--screenshot` viewer works. Runtime map cache lives in `analysis/maps/`.
 - Live 1.2 protocol corrections: Spatula `metaGameState` payload is 12 bytes (a trailing `0x2f` in some frames is a separate packet); `syncMe` ack reports ammo for the active weapon slot, and the server does not echo our own swap, so the client switches after two acks.
 - Map catalog: 116 live maps extracted into `src/maps.rs` from `var oi=[...]`; `map_idx` indexes it directly. Verified live `map_idx=59` → "Maze Runner Eggsmas"; `--list-maps` prints it, `--play-type 1 --map 64` created a private Mud Gulch Eggsmas game live (owner, 0 decode errors).
 - Private-game owner flow: server sends `0x12 requestGameOptions`; client replies with `gameOptions` (`10 04 04 04 00` + 7 zero bytes); live verified.
-- Map asset pipeline groundwork: `tools/map_assets.py` downloads manifest/lightmap/GLB; `src/mapdata.rs` parses live manifest placements (`SPECIAL.spawn-*`, `SPECIAL.spatula.none`, prefab keys) and `models/map.glb` prefab kit (1,047 prefabs, 172,939 verts, 103,479 tris on map 64). `--inspect-map-dir` prints parsed stats.
+- Map asset pipeline: `tools/map_assets.py` downloads manifest/lightmap/GLB; `src/mapdata.rs` parses live manifests and decodes GLB geometry (POSITION/NORMAL/COLOR_0/indices) plus lighting; `src/assets.rs` downloads/caches map assets at runtime over HTTPS. Map 64: 886 rendered prefabs, 152,804 verts, 92,856 tris; map 59: 1,026 prefabs, 510,259 verts, 302,417 tris.
 - Matchmaker needs browser-like `Origin` and `User-Agent` headers; without them it closes the socket with code 4444. Guest sessions expire; refresh with `tools/get_session.py`. Occasional `findGame` joins close with 4012 (game destroyed); retrying or using `--region useast` works.
-- Not started: native 3D renderer/audio, mouse aim, menus, full physics/game-mode rules, account/services UI, embedded auth flow.
+- Not started for the replica: local map collision/physics, real player/weapon models (`models/egg.glb`, first-person animations), lightmap decoding/skybox textures, audio, main menu/server browser, account/loadout UI, embedded auth flow.
 
 ## Repo layout
 
 | Path | Purpose |
 | --- | --- |
-| `Cargo.toml`, `src/` | Rust client crate (`game`, `world`, `input`, `prediction`, `script`, `terminal`, `maps`, `mapdata`, ...) |
+| `Cargo.toml`, `src/` | Rust client crate (`game`, `world`, `input`, `prediction`, `script`, `terminal`, `mapdata`, `render`, `live`, `liveview`, `assets`, `maps`, ...) |
 | `tools/` | Python analysis/session helpers and `extract_map_catalog.py` |
 | `analysis/` | Local raw captures, downloads, `session.json` (git-ignored) |
 | `shell-rust-obsidian/` | Obsidian vault with context and protocol notes |
@@ -63,7 +65,17 @@ cargo run -- --session analysis/session.json --seconds 20
 # live movement test (respawn + 30 Hz syncMe, hold W)
 cargo run -- --session analysis/session.json --seconds 18 --move --yaw 0 --pitch 0
 
-# playable terminal mode (HUD/radar/chat/scoreboard; Esc quits)
+# native 3D live game window (public match by default)
+cargo run --release -- --session analysis/session.json --play3d
+
+# native 3D private game on a chosen map
+cargo run --release -- --session analysis/session.json --region useast \
+  --play-type 1 --map 64 --game-type 2 --play3d --seconds 60
+
+# offline map viewer / offscreen screenshot
+./target/release/shellshockers-rs.exe --render analysis/maps/map64 --screenshot analysis/map64.png --camera 7,4,2,1.57,0
+
+# playable terminal mode (fallback; Esc quits)
 cargo run --release -- --session analysis/session.json --play
 
 # timed live action script + snapshot
@@ -89,4 +101,4 @@ python tools/show_capture.py analysis/captures/gamejoin.json --ws --frames 12
 
 ## Linked notes
 
-[[Architecture]] · [[Network Protocol]] · [[Input and Prediction]] · [[Playable Terminal Client]] · [[Map Catalog]] · [[Wire Captures]] · [[Live Engine and WASM]] · [[Roadmap]] · [[2026-12-16]]
+[[Live 3D Client]] · [[Architecture]] · [[Network Protocol]] · [[Input and Prediction]] · [[Playable Terminal Client]] · [[Map Catalog]] · [[Wire Captures]] · [[Live Engine and WASM]] · [[Roadmap]] · [[2026-12-16]]

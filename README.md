@@ -8,7 +8,9 @@ Milestone 1 is working live: headless Rust network client — guest session → 
 
 Milestone 2 active control is working live too: `requestRespawn`, live 1.2 `coords` view encoding, and 30 Hz movement samples sent in `syncMe` every 100 ms. Actions work live: reload, swap, grenade, melee, chat request, pause, keepAlive. `src/world.rs` builds a live world model and JSON snapshot; `src/maps.rs` maps `map_idx` to the 116 live maps.
 
-**Playable terminal alpha:** `cargo run --release -- --session analysis/session.json --play` opens a crossterm screen with HUD, radar, scoreboard, feed, chat, and live keyboard controls (WASD, Space, V scope, J fire, R reload, E swap, Q grenade, F melee, P pause, arrows look, T/Space respawn, Enter chat, Esc quit). Underlying input/actions are live verified by timed scripts; the interactive terminal screen still needs a manual look in a real terminal. Native 3D rendering and mouse aim are next.
+**Native 3D live alpha (main client):** `cargo run --release -- --session analysis/session.json --play3d` opens a wgpu/winit window that joins a live match, loads the live map from the manifest and shared `models/map.glb` prefab kit, and renders it with vertex-colour lighting and fog. It includes mouse capture/look, first-person EggK-47 viewmodel, remote eggs/name tags/items/beams/explosions, crosshair, HP/shield/ammo HUD, kill feed, chat input, Tab scoreboard, death overlay and runtime map download/cache. Verified live on private map 64 (Mud Gulch Eggsmas), a public Teams game on map 64 (13 players), and uncached map 59 (Maze Runner Eggsmas, fetched at runtime).
+
+**Playable terminal alpha (fallback):** `cargo run --release -- --session analysis/session.json --play` opens a crossterm screen with HUD, radar, scoreboard, feed, chat, and live keyboard controls. Movement/look and key release were tested in Windows Terminal. The end goal is a direct desktop replica of the game; the terminal stays as tooling/fallback.
 
 Research and protocol notes are in the Obsidian vault: `shell-rust-obsidian/` (start at `Welcome.md`).
 Agent/project context for coding tools: `AGENTS.md`.
@@ -25,20 +27,32 @@ python tools/get_session.py --out analysis/session.json
 cargo build
 cargo run -- --session analysis/session.json --seconds 20
 
-# 3. Playable terminal mode (Esc quits; needs an interactive terminal)
+# 3. Native 3D live game window (public match; click to capture mouse, Esc to release/close)
+cargo run --release -- --session analysis/session.json --play3d
+
+# 4. Native 3D private game on a chosen map
+cargo run --release -- --session analysis/session.json --region useast \
+  --play-type 1 --map 64 --game-type 2 --play3d --seconds 60
+
+# 5. Offline map viewer / screenshot
+./target/release/shellshockers-rs.exe --render analysis/maps/map64 --screenshot analysis/map64.png --camera 7,4,2,1.57,0
+
+# 6. Playable terminal mode (fallback; Esc quits; needs an interactive terminal)
 cargo run --release -- --session analysis/session.json --play
 
-# 4. Timed live action script + world snapshot
+# 7. Timed live action script + world snapshot
 cargo run -- --session analysis/session.json --region useast --seconds 17 --keepalive 3 \
   --script "wait 1.5; respawn; wait 1.5; yaw 0.45; hold wf 0.8; reload; wait 2; swap 1; fire 0.5; grenade 0.5; melee; chat gg" \
   --dump-state analysis/script_snapshot.json
 ```
 
-Options: `--region uswest`, `--game-type 2` (0 FFA, 1 Teams, 2 Spatula, 3 KOTC), `--play-type 1 --map 64` (create private on a catalog map), `--list-maps`, `--inspect-map-dir <dir>`, `--name <name>`, `--list-regions`, `--play` (terminal HUD/controls), `--control` (respawn + `syncMe`), `--move` (hold W; implies `--control`), `--yaw <rad>`, `--pitch <rad>`, `--script <commands>` (implies `--control`), `--keepalive <secs>`, `--dump-state <path>`.
+Options: `--region uswest`, `--game-type 2` (0 FFA, 1 Teams, 2 Spatula, 3 KOTC), `--play-type 1 --map 64` (create private on a catalog map), `--list-maps`, `--inspect-map-dir <dir>`, `--name <name>`, `--list-regions`, `--play3d` (native 3D window), `--play` (terminal HUD/controls), `--render <dir>`, `--screenshot <path>`, `--camera x,y,z,yaw,pitch`, `--control` (respawn + `syncMe`), `--move` (hold W; implies `--control`), `--yaw <rad>`, `--pitch <rad>`, `--script <commands>` (implies `--control`), `--keepalive <secs>`, `--dump-state <path>`.
 
-Map data for the upcoming renderer: `python tools/map_assets.py --map 64 --out analysis/maps/map64` downloads the live map manifest, lightmap and shared prefab GLB; `cargo run -- --inspect-map-dir analysis/maps/map64` parses them in Rust (placements, spawn markers, prefab names/bounds).
+3D controls: click the window to capture the mouse. `WASD` move, `Space` jump / respawn when dead, LMB or `J` fire, `R` reload, `E` / `1` / `2` swap or pick weapon, `Q` grenade, `F` melee, `V` hold scope, `Tab` hold scoreboard, `Enter` chat, `Esc` releases the mouse first then closes the window. With `--seconds N` the network task disconnects after N seconds; close the window manually when done.
 
-Play controls: `WASD` move, `Space` jump / respawn when dead, `V` scope, `J` hold fire, `R` reload, `E` swap weapon, `Q` grenade, `F` melee, `P` pause, arrows look, `T` respawn when dead, `Enter` chat, `Esc`/`Ctrl+C` quit. A terminal of at least 80x24 is recommended.
+Map assets: the 3D client downloads and caches map manifests under `analysis/maps/<idx>_<filename>/` and reuses a cached `models/map.glb` prefab kit. For offline work, `python tools/map_assets.py --map 64 --out analysis/maps/map64` downloads manifest, lightmap and GLB; `cargo run -- --inspect-map-dir analysis/maps/map64` parses them in Rust.
+
+Terminal play controls (fallback): `WASD` move, `Space` jump / respawn when dead, `V` scope, `J` hold fire, `R` reload, `E` swap weapon, `Q` grenade, `F` melee, `P` pause, arrows look, `T` respawn when dead, `Enter` chat, `Esc`/`Ctrl+C` quit. A terminal of at least 80x24 is recommended.
 
 ## Tools
 
@@ -54,5 +68,5 @@ Raw captures and `analysis/session.json` are git-ignored. Do not commit session 
 
 ## Layout
 
-- `src/` — Rust client (`buffer`, `protocol`, `session`, `matchmaker`, `control`, `world`, `input`, `prediction`, `script`, `terminal`, `maps`, `mapdata`, `game`, `main`).
-- `shell-rust-obsidian/` — context notes, protocol reference, input/prediction notes, playable client notes, map catalog, engine research, wire captures, roadmap, session logs.
+- `src/` — Rust client (`buffer`, `protocol`, `session`, `matchmaker`, `control`, `world`, `input`, `prediction`, `script`, `terminal`, `maps`, `mapdata`, `assets`, `render`, `live`, `liveview`, `game`, `main`, plus shaders `scene.wgsl`, `overlay.wgsl`).
+- `shell-rust-obsidian/` — context notes, protocol reference, input/prediction notes, live 3D client and terminal notes, map catalog, engine research, wire captures, roadmap, session logs.

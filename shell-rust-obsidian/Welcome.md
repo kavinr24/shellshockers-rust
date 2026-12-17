@@ -5,6 +5,7 @@ Notes and context for building a fast desktop Rust client that speaks the live S
 ## Start here
 
 - [[Project Context]] — goal, rules, repo layout, how to run
+- [[Live 3D Client]] — `--play3d` native wgpu game window, controls, renderer pipeline and live test results
 - [[Architecture]] — Rust modules and data flow
 - [[Network Protocol]] — endpoints, packet encoding, opcode and packet layouts
 - [[Input and Prediction]] — player input, local prediction, timed scripts, live action checks
