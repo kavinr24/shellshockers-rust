@@ -41,11 +41,44 @@ When a match loads, the wrapper fetches map JSON first:
 2. **Reuse live WASM**: host `render_bg.wasm` from Rust and feed it packets/input; could give exact live simulation, but it is 20 MB of WAT, expects JS/WebGL bindings and is not a simple drop-in. `build_map_mesh`/`game_hud` exports may still help as reference.
 3. **Hybrid**: Rust world model + terminal HUD now; add wgpu radar/3D later using the map catalog and extracted assets.
 
+## Map 64 live files (Mud Gulch Eggsmas, 2026-12-16)
+
+`tools/map_assets.py --map 64 --out analysis/maps/map64` downloaded the public assets (no session needed):
+
+| File | Size | Notes |
+| --- | --- | --- |
+| `maps/mudGulchc.json?az93pxklzl` | 30,931 bytes | Map manifest, `fileVersion: 2` |
+| `maps/mudGulchc.lightmap?az93pxklzl` | 426,588 bytes | Per-map lightmap (format not decoded yet) |
+| `models/map.glb` | 6,773,756 bytes | Shared prefab mesh library |
+
+### Manifest structure
+
+- Top keys: `fileVersion`, `sun` (`direction x/y/z`, `color`), `ambient`, `fog` (`density`, `color`), `data`, `palette`, `render`, `width`, `height`, `depth`, `name`, `surfaceArea`, `extents` (`x/y/z min/max`, width/height/depth), `skybox`, `modes`, `availability`, `numPlayers`.
+- `data` maps prefab names to placement lists: `{x, y, z, rx?, ry?, rz?}`. Map 64 has 45 prefab keys and 1,022 placements on a 16×9×29 grid (`x` 0..15, `y` 0..8, `z` 0..28; rotations 0..3 = quarter turns).
+- Marker keys: `SPECIAL.spawn-red.none` (9), `SPECIAL.spawn-blue.none` (9), `SPECIAL.spatula.none` (1 at cell `(10,7,14)`), `SPECIAL.barrier.none`, `DYNAMIC.capture-zone.none` (105 placements).
+- Gameplay world coordinates = placement cell + `(0.5, 0, 0.5)`: live respawn `(0.5, 5.0, 8.5)` matches `spawn-red` cell `(0,5,8)`; live `metaGameState` spatula `(10.5, 7.0, 14.5)` matches cell `(10,7,14)`.
+- `extents` on map 64 are `x 18..33, y 0..8, z 10..38` (not used for the gameplay coordinate check above; likely renderer/lightmap origin metadata).
+
+### GLB prefab library
+
+- glTF 2.0 binary (`glTF` v2, generator "Khronos glTF Blender I/O v4.2.57"), total 6,773,756 bytes: JSON chunk 731,396 bytes + BIN chunk 6,042,332 bytes.
+- 1,047 nodes and 1,047 meshes, 3,061 accessors; **no materials, textures, images, skins, animations or cameras**. Meshes use `POSITION`, `NORMAL`, optional `COLOR_0` (vertex color) and `indices`.
+- Total 172,939 vertices / 103,479 triangles across all prefabs. Prefab meshes are unit-cell sized (commonly bounds `[-0.5, -0.5, -0.5]..[0.5, 0.5, 0.5]`), so each placement translates the prefab to its cell centre; rotate by `rx/ry/rz` quarter turns.
+- Node names match manifest `data` keys. On map 64, 41/45 keys match GLB prefabs; the missing four are marker-only (`SPECIAL.spawn-red.none`, `SPECIAL.spawn-blue.none`, `SPECIAL.spatula.none`, `SPECIAL.barrier.none`). The GLB is a shared kit: 1,006 of 1,047 prefabs are unused on map 64.
+- `models/map.glb` is therefore a **prefab kit**, not a full assembled map. A renderer must instance placements from the manifest using the prefab meshes.
+- Skybox assets are `img/skyboxes/<skybox>/skybox_<face>.jpg` (`default` for map 64); per-map lightmap and vertex colors likely carry much of the look with no GLB materials.
+
+### Tools and code
+
+- `tools/map_assets.py --map <idx>` downloads manifest/lightmap/GLB into `analysis/maps/<idx>_<filename>/` and writes `summary.json` with placement counts, spawns, top prefabs and GLB match info.
+- `src/mapdata.rs` parses the manifest and GLB in Rust: `MapManifest`, `Placement::world_pos`, `team_spawns`, `spatula_spawns`, `PrefabLibrary::parse_glb`, `missing_for_manifest`.
+- `cargo run -- --inspect-map-dir analysis/maps/map64` prints the parsed summary. Verified output on live map 64: 1,022 placements, 1,047 prefabs, 172,939 verts, 103,479 tris, matched 41/45, missing the four `SPECIAL.*` markers.
+
 ## Next research steps
 
-- Fetch one map triple (`maps/<filename>.json?hash`, `models/map.glb?v`, `maps/<filename>.lightmap?hash`) with a valid session and inspect headers/sizes/format.
-- Check `build_map_mesh` export signature and what it returns; inspect map JSON keys for spawn points, collision, skybox and entities.
-- Decide renderer (wgpu candidate) and write a minimal viewer that draws the map mesh with a free camera before wiring players.
+- Decode the lightmap format and how the engine maps vertex colors/lightmap to lighting; inspect `game_map_overview` and `build_map_mesh` exports.
+- Decide renderer (wgpu candidate) and write a minimal viewer that loads `mapdata` + GLB buffers and draws map 64 with a free camera before wiring players.
+- Check `models/egg.glb` and other dynamic model assets for player/item visuals.
 
 ## Linked notes
 

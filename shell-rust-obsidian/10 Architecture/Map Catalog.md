@@ -47,10 +47,15 @@ python tools/extract_map_catalog.py analysis/raw/shellshock.js --json | head
 [game] summary: ... packets=804 ... decodeErrors=0 ...
 ```
 
+## CLI and private map selection
+
+- `cargo run -- --list-maps` prints all 116 maps and exits without using the network.
+- `cargo run -- --play-type 1 --map <idx> ...` creates a private game on that map. `matchmaker::find_game_request` adds `"map": idx` only for `playType = 1`; the CLI rejects `--map` without `--play-type 1` and rejects unknown indices.
+- Live check 2026-12-16: `cargo run -- --play-type 1 --map 64 --region useast --seconds 8 --control --move` created a private game (`private=true`), joined as owner on `map_idx=64 map="Mud Gulch Eggsmas"`, respawned and moved; after adding `requestGameOptions` handling the run had 152 packets and **0 decode errors**.
+
 ## Next
 
-- Use `filename`/`hash` to fetch map JSON/GLB/lightmap for the renderer. See [[Live Engine and WASM]].
-- Add `--map <idx>` when creating private games (`matchmaker` supports a `map` field for `playType=1`) if needed for renderer tests.
+- Use `filename`/`hash` to fetch map JSON/GLB/lightmap for the renderer: `python tools/map_assets.py --map 64`. See [[Live Engine and WASM]] and [[Network Protocol]].
 
 ## Linked notes
 

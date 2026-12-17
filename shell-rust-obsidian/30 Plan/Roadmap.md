@@ -46,19 +46,23 @@
 - [x] Outgoing `switchTeam`, `changeCharacter`, `requestRespawn`.
 - [x] Decode all live server packets seen in captures, including `metaGameState` all modes, `hitMeHardBoiled`, `beginShellStreak`, `endShellStreak`, `updateBalance`.
 - [x] Fix Spatula `metaGameState` 12-byte payload vs trailing `0x2f` packet; fix active-slot ammo acks with two-ack pending swap.
+- [x] Private-game owner flow: decode `requestGameOptions` (`0x12`) and reply with default `gameOptions` (`0x10`, 4/4/4, flags 0, all weapons on); live verified 0 decode errors.
+- [x] `--list-maps` and `--map <idx>` for `--play-type 1`; live verified private game on map 64 (Mud Gulch Eggsmas).
 
 ## M4 — World model and metadata (done)
 
 - [x] World/entity store (`src/world.rs`): players, ammo, active slot, items, shots, explosions, feed, mode state (FFA, Teams, Spatula, KOTC).
 - [x] JSON `--dump-state` snapshot.
 - [x] Live map catalog (`src/maps.rs`, 116 entries) + `World::map_info()`, HUD/log map names.
+- [x] Map asset fetcher (`tools/map_assets.py`) and Rust parsers (`src/mapdata.rs`) for manifest placements and `models/map.glb` prefab kit; live-verified on map 64.
 - [ ] Server tick buffer / entity interpolation (only needed for smooth 3D rendering).
 
 ## M5 — Desktop client (next)
 
-- [ ] Inspect one map triple: `maps/<filename>.json?hash`, `models/map.glb?v`, `maps/<filename>.lightmap?hash`.
+- [x] Inspect map triple (`maps/mudGulchc.json`, `models/map.glb`, `maps/mudGulchc.lightmap`): 45 prefab keys / 1,022 placements; GLB 1,047 prefabs, 172,939 verts, 103,479 tris; unit-cell prefab bounds; world pos = cell centre `(x+0.5, y, z+0.5)`.
+- [ ] Decode lightmap format / vertex-color lighting; inspect `build_map_mesh` and `game_map_overview`.
 - [ ] Renderer choice and map/asset pipeline (wgpu candidate; see [[Live Engine and WASM]]).
-- [ ] Minimal 3D map viewer + free camera; then wire players/items/tracers from `World`.
+- [ ] Minimal 3D map viewer + free camera (load `mapdata` + GLB buffers, instance placements of map 64); then wire players/items/tracers from `World`.
 - [ ] Mouse aim/capture, camera, audio.
 - [ ] Menus, server/region/map picker, settings.
 - [ ] Embedded/auth flow for sessions (replace the Python helper if possible).
@@ -70,6 +74,11 @@
 - `0dbcc67` Add input state, local prediction, and live action scripts
 - `250a446` Add playable terminal client with HUD, radar, chat, and live controls
 - `4926fb3` Add live map catalog and show map names in logs and HUD
+- `220f475` Document playable terminal client, input prediction, and map catalog in vault
+- `4aa1e9a` Add --list-maps and --map for private games
+- `a4c930c` Handle requestGameOptions and answer with default gameOptions
+- `a3245ef` Add live map asset inspector for manifest, lightmap, and GLB prefabs
+- `d354021` Parse live map manifests and GLB prefab library in Rust
 
 ## Risks
 

@@ -32,7 +32,9 @@ Rendering, input, physics and UI come after the network layer is reliable.
 - Action coverage works live: outgoing `swapWeapon`, `reload`, `melee`, `throwGrenade`, `chat`, `pause`, `switchTeam`, `changeCharacter`, `keepAlive`; incoming melee, swap, grenade, chat, streaks, balance, hitMeHardBoiled, all four `metaGameState` variants. `src/world.rs` builds a live world model and JSON snapshot (`--dump-state`).
 - **Playable terminal alpha** (`--play`): crossterm raw-mode screen with HUD, radar, scoreboard, feed, chat, keyboard movement/look/fire/reload/swap/grenade/melee/pause/respawn. Logic is unit tested (44 tests) and underlying actions are live verified by scripts; the actual interactive terminal screen has not yet been visually checked by the author.
 - Live 1.2 protocol corrections: Spatula `metaGameState` payload is 12 bytes (a trailing `0x2f` in some frames is a separate packet); `syncMe` ack reports ammo for the active weapon slot, and the server does not echo our own swap, so the client switches after two acks.
-- Map catalog: 116 live maps extracted into `src/maps.rs` from `var oi=[...]`; `map_idx` indexes it directly. Verified live `map_idx=59` → "Maze Runner Eggsmas".
+- Map catalog: 116 live maps extracted into `src/maps.rs` from `var oi=[...]`; `map_idx` indexes it directly. Verified live `map_idx=59` → "Maze Runner Eggsmas"; `--list-maps` prints it, `--play-type 1 --map 64` created a private Mud Gulch Eggsmas game live (owner, 0 decode errors).
+- Private-game owner flow: server sends `0x12 requestGameOptions`; client replies with `gameOptions` (`10 04 04 04 00` + 7 zero bytes); live verified.
+- Map asset pipeline groundwork: `tools/map_assets.py` downloads manifest/lightmap/GLB; `src/mapdata.rs` parses live manifest placements (`SPECIAL.spawn-*`, `SPECIAL.spatula.none`, prefab keys) and `models/map.glb` prefab kit (1,047 prefabs, 172,939 verts, 103,479 tris on map 64). `--inspect-map-dir` prints parsed stats.
 - Matchmaker needs browser-like `Origin` and `User-Agent` headers; without them it closes the socket with code 4444. Guest sessions expire; refresh with `tools/get_session.py`. Occasional `findGame` joins close with 4012 (game destroyed); retrying or using `--region useast` works.
 - Not started: native 3D renderer/audio, mouse aim, menus, full physics/game-mode rules, account/services UI, embedded auth flow.
 
@@ -40,7 +42,7 @@ Rendering, input, physics and UI come after the network layer is reliable.
 
 | Path | Purpose |
 | --- | --- |
-| `Cargo.toml`, `src/` | Rust client crate (`game`, `world`, `input`, `prediction`, `script`, `terminal`, `maps`, ...) |
+| `Cargo.toml`, `src/` | Rust client crate (`game`, `world`, `input`, `prediction`, `script`, `terminal`, `maps`, `mapdata`, ...) |
 | `tools/` | Python analysis/session helpers and `extract_map_catalog.py` |
 | `analysis/` | Local raw captures, downloads, `session.json` (git-ignored) |
 | `shell-rust-obsidian/` | Obsidian vault with context and protocol notes |
@@ -71,6 +73,14 @@ cargo run -- --session analysis/session.json --region useast --seconds 17 --keep
 
 # regenerate map catalog from downloaded live shellshock.js
 python tools/extract_map_catalog.py analysis/raw/shellshock.js --rust src/maps.rs
+
+# list maps / create private game on map 64
+cargo run -- --list-maps
+cargo run -- --play-type 1 --map 64 --region useast --seconds 8 --control --move
+
+# download and inspect map assets for the renderer
+python tools/map_assets.py --map 64 --out analysis/maps/map64
+cargo run -- --inspect-map-dir analysis/maps/map64
 
 # re-capture browser traffic
 python tools/capture_web.py "https://shellshock.io/" --seconds 8 --click "button.play-button" --wait-after-click 25 --out analysis/captures/gamejoin.json

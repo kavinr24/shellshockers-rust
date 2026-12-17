@@ -235,7 +235,14 @@ Captured with `tools/capture_action_probe.py` and checked in live script runs (`
 | `changeCharacter` | `0e <class 0-6>` | Opcode 14 + class index |
 | `pause` | `0f` | Opcode 15, no payload |
 | `keepAlive` | `38` | Opcode 56, no payload; builder live-sent on a timer with no errors |
+| `gameOptions` | `10 <gravity u8> <damage u8> <regen u8> <flags u8> <7 weapon-disabled u8>` | Opcode 16, 11 payload bytes. Private-game owner replies to server `requestGameOptions` (`12`) with its settings |
 | `requestRespawn` | `30` | Opcode 48, no payload |
+
+### Private-game `requestGameOptions` (18) and `gameOptions` (16)
+
+- A newly created private game sends a single-byte `0x12` (`requestGameOptions`) to the owner; the live JS calls `sendGameOptions()` on that event.
+- The owner replies with opcode `0x10` (`gameOptions`) followed by `gravity u8, damage u8, healthRegen u8, flags u8, weaponDisabled[7] u8` (the same layout the server uses when it sends `gameOptions` back). Live defaults are `4, 4, 4, 0` and seven zero bytes (`10 04 04 04 00 00 00 00 00 00 00 00`).
+- The client answers with the default when it receives `0x12`; the server echoed `gameOptions gravity=4/4 damage=4/4 regen=4/4 flags=0 disabled=[0,...]` in a live private run on map 64 with 0 decode errors. Server `GameOptions` values are logged as raw bytes (`gravity/4`, `damage/4`, `regen/4`).
 
 Fire has no separate one-shot frame: hold fire by setting `KEY_FIRE` (32) and `shots=1` in each 30 Hz `syncMe` sample (verified in captured mouse-hold traffic).
 

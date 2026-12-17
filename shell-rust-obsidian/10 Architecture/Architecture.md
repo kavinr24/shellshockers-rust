@@ -40,7 +40,8 @@ Rust client
 | `src/prediction.rs` | `LocalPredictor`: dead-reckoning movement at 30 Hz, blend/snap reconciliation on `syncMe` acks |
 | `src/script.rs` | `ScriptRunner`: timed live scripts (`wait`, `respawn`, `hold`, `fire`, `yaw`, `swap`, `grenade`, `melee`, `chat`, ...) |
 | `src/terminal.rs` | Playable terminal mode: crossterm raw screen, HUD, radar, scoreboard, feed, chat input, key mapping; pure `render_frame` and `handle_key` tests |
-| `src/maps.rs` | Generated live map catalog (116 entries) from `var oi=[...]`; `gameJoined.map_idx` lookup |
+| `src/maps.rs` | Generated live map catalog (116 entries) from `var oi=[...]`; `gameJoined.map_idx` lookup, `--list-maps` table |
+| `src/mapdata.rs` | Renderer groundwork: parses live map manifest JSON (placements, spawns, extents) and `models/map.glb` prefab library (names, bounds, vertices/tris); `--inspect-map-dir` |
 | `src/game.rs` | Game socket connect, handshake, ping/keepAlive loop, input script/terminal integration, manual action send, prediction reconcile, packet logging/stats |
 | `src/main.rs` | Small CLI (`--play`, `--script`, `--control`, `--move`, `--keepalive`, ...), wires the flow together |
 
@@ -62,7 +63,7 @@ Rust client
 2. **World model** (done for live play): players, ammo, items, feed, mode state, map lookup; JSON snapshot.
 3. **Input/controller** (done for terminal): keyboard bits, view arrows, script runner, actions; local prediction (dead reckoning). Mouse aim waits for the renderer.
 4. **Playable terminal client** (alpha done): HUD, radar, scoreboard, chat, controls. See [[Playable Terminal Client]].
-5. **Render/audio** (next): live engine uses WASM + `models/map.glb` + map JSON/lightmap; renderer choice likely wgpu. See [[Live Engine and WASM]].
+5. **Render/audio** (next): live engine uses WASM + `models/map.glb` (1,047-prefab kit) + map JSON placements/lightmap; wgpu candidate. `tools/map_assets.py` downloads assets and `src/mapdata.rs` parses them. See [[Live Engine and WASM]].
 6. **Desktop UI** (planned): server browser, settings, account/services (friends, loadout, shop), embedded auth flow.
 
 ## Open questions

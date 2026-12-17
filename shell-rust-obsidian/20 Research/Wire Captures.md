@@ -119,6 +119,9 @@ Command: `cargo run -- --session analysis/session.json --seconds 18 --move --yaw
 - Script run 2 (17 s, useast): 1,010 frames / 1,058 packets, **0 decode errors**, 7 actions, 3 keepAlives, 71 sync frames; own `throwGrenade player=14` broadcast observed. Details in [[Input and Prediction]].
 - Plain `--control --move` check after loop changes: 1,153 frames / 1,227 packets, **0 decode errors**, 76 sync frames, 16 prediction snaps (walked into walls), RTT ~82 ms.
 - Map check run (7 s, useast): joined `map_idx=59 map="Maze Runner Eggsmas"`; 744 frames / 804 packets, **0 decode errors**. Map catalog in [[Map Catalog]].
+- Private map run 1 (`--play-type 1 --map 64`, 8 s, useast): matched private game on Mud Gulch Eggsmas, joined as owner `player_id=0`, `private=true`, `map_idx=64`; 134 frames / 149 packets, **1 decode error** from previously unhandled `0x12` (`requestGameOptions`) sent to the owner.
+- Added `Packet::RequestGameOptions` + default `gameOptions` reply. Private map run 2: 136 frames / 152 packets, **0 decode errors**; server sent `requestGameOptions`, client replied `10 04 04 04 00 x7`, server echoed `gameOptions gravity=4/4 damage=4/4 regen=4/4 flags=0 disabled=[0,...]`; respawned at `(4.5,4.0,20.5)`, 54 sync frames sent.
+- Map asset fetch (`tools/map_assets.py --map 64`): manifest 30,931 bytes, lightmap 426,588 bytes, `models/map.glb` 6,773,756 bytes (1,047 prefab meshes, 172,939 verts, 103,479 tris). Rust `--inspect-map-dir` parsed the same folder: 45 prefab keys, 1,022 placements, 41/45 matched; missing keys are the four marker-only `SPECIAL.*` entries. Details in [[Live Engine and WASM]].
 
 ## Guest session helper
 
