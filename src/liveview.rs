@@ -220,10 +220,58 @@ fn append_beam(
     let xform = Mat4::from_cols(
         Vec4::new(right.x, right.y, right.z, 0.0) * (half_width * 2.0),
         Vec4::new(up.x, up.y, up.z, 0.0) * (half_width * 2.0),
-        Vec4::new(dir.x, dir.y, dir.z, 0.0) * len,
+        Vec4::new(-dir.x, -dir.y, -dir.z, 0.0) * len,
         Vec4::new(mid.x, mid.y, mid.z, 1.0),
     );
     append_template(vertices, indices, cube, xform, color);
+}
+
+/// First-person EggK-47 viewmodel built from camera-space boxes.
+fn append_viewmodel(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u32>,
+    cube: &TemplateMesh,
+    camera: &Camera,
+    recoil: f32,
+    bob_x: f32,
+    bob_y: f32,
+) {
+    let forward = camera.forward();
+    let right = camera.right_flat();
+    let up = right.cross(forward).normalize_or(Vec3::Y);
+    let back = -forward;
+    let blue = [0.04, 0.22, 0.95, 1.0];
+    let dark = [0.025, 0.03, 0.045, 1.0];
+    let purple = [0.24, 0.05, 0.55, 1.0];
+    let hand = [0.24, 0.82, 0.18, 1.0];
+    let orange = [1.0, 0.40, 0.04, 1.0];
+
+    let mut add = |cx: f32, cy: f32, cz: f32, sx: f32, sy: f32, sz: f32, color: [f32; 4]| {
+        let origin = camera.pos
+            + right * (cx + bob_x)
+            + up * (cy + bob_y)
+            + forward * (cz - recoil);
+        let xform = Mat4::from_cols(
+            Vec4::new(right.x, right.y, right.z, 0.0) * sx,
+            Vec4::new(up.x, up.y, up.z, 0.0) * sy,
+            Vec4::new(back.x, back.y, back.z, 0.0) * sz,
+            Vec4::new(origin.x, origin.y, origin.z, 1.0),
+        );
+        append_template(vertices, indices, cube, xform, color);
+    };
+    // Rear stock, receiver, front handguard.
+    add(0.30, -0.29, 0.25, 0.12, 0.14, 0.22, blue);
+    add(0.30, -0.27, 0.50, 0.15, 0.17, 0.40, blue);
+    add(0.30, -0.27, 0.78, 0.13, 0.15, 0.30, blue);
+    // Top rail, barrel, orange sight block.
+    add(0.30, -0.18, 0.83, 0.09, 0.07, 0.50, dark);
+    add(0.30, -0.18, 1.12, 0.055, 0.055, 0.30, dark);
+    add(0.30, -0.13, 0.98, 0.075, 0.055, 0.10, orange);
+    // Magazine, grip, and egg hands.
+    add(0.30, -0.46, 0.60, 0.11, 0.27, 0.16, purple);
+    add(0.285, -0.40, 0.46, 0.13, 0.16, 0.18, purple);
+    add(0.26, -0.34, 0.82, 0.19, 0.13, 0.20, hand);
+    add(0.26, -0.37, 0.42, 0.16, 0.15, 0.18, hand);
 }
 
 // ---- 2D HUD overlay -------------------------------------------------------
@@ -641,9 +689,42 @@ impl LiveWindow {
     fn build_dynamic(
         &self,
         snap: &Snapshot,
+        camera: &Camera,
         vertices: &mut Vec<MeshVertex>,
         indices: &mut Vec<u32>,
     ) {
+        if snap.joined && snap.alive && self.scene_loaded {
+            let firing = self.mouse_fire || self.keys.contains(&KeyCode::KeyJ);
+            let moving = self.keys.iter().any(|code| {
+                matches!(
+                    code,
+                    KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                )
+            });
+            let recoil = if firing {
+                0.022 + (self.time * 42.0).sin().abs() * 0.010
+            } else {
+                0.0
+            };
+            let (bob_x, bob_y) = if moving {
+                let t = self.time * 10.0;
+                (t.sin() * 0.012, (t * 2.0).sin().abs() * 0.010)
+            } else {
+                (
+                    (self.time * 2.0).sin() * 0.003,
+                    (self.time * 2.0).cos() * 0.003,
+                )
+            };
+            append_viewmodel(
+                vertices,
+                indices,
+                &self.cube,
+                camera,
+                recoil,
+                bob_x,
+                bob_y,
+            );
+        }
         for (id, player) in &snap.world.players {
             if Some(*id) == snap.my_id || !player.alive || !player.playing {
                 continue;
@@ -778,6 +859,8 @@ impl LiveWindow {
         let cx = width * 0.5;
         let cy = height * 0.5;
         let local = snap.world.local();
+        let scoreboard_open =
+            self.keys.contains(&KeyCode::Tab) && snap.joined && !self.chat_active;
 
         // Name tags for remote players.
         if self.scene_loaded {
@@ -883,8 +966,12 @@ impl LiveWindow {
             );
         }
 
-        // Kill/event feed on the right.
-        let feed: Vec<_> = snap.world.feed.iter().rev().take(6).collect();
+        // Kill/event feed on the right (hidden while the scoreboard is open).
+        let feed: Vec<_> = if scoreboard_open {
+            Vec::new()
+        } else {
+            snap.world.feed.iter().rev().take(6).collect()
+        };
         for (index, entry) in feed.iter().enumerate() {
             let color = match entry.kind.as_str() {
                 "die" | "explode" => [1.0, 0.38, 0.32, 0.95],
@@ -948,7 +1035,7 @@ impl LiveWindow {
         }
 
         // Scoreboard on Tab.
-        if self.keys.contains(&KeyCode::Tab) && snap.joined && !self.chat_active {
+        if scoreboard_open {
             let mut rows: Vec<&Player> = snap.world.players.values().collect();
             rows.sort_by(|a, b| {
                 b.score
@@ -956,33 +1043,63 @@ impl LiveWindow {
                     .then_with(|| b.kills.cmp(&a.kills))
                     .then_with(|| a.name.cmp(&b.name))
             });
-            let panel_w = 620.0 * u;
+            let panel_w = 680.0 * u;
             let row_h = 20.0 * u;
             let panel_h = (rows.len().min(16) as f32 + 2.4) * row_h + 24.0 * u;
             let px = cx - panel_w * 0.5;
             let py = 110.0 * u;
-            overlay.rect(px, py, panel_w, panel_h, [0.01, 0.02, 0.04, 0.86]);
+            overlay.rect(px, py, panel_w, panel_h, [0.01, 0.02, 0.04, 0.9]);
             overlay.outline(px, py, panel_w, panel_h, 2.0 * u, [0.25, 0.65, 0.85, 0.8]);
-            overlay.text(&format!("SCOREBOARD - {}", snap.world.players.len()), px + 14.0 * u, py + 10.0 * u, fs * 1.1, yellow);
-            overlay.text_right("KILLS  DEATHS  SCORE", px + panel_w - 14.0 * u, py + 12.0 * u, fs * 0.85, dim);
+            overlay.text(
+                &format!("SCOREBOARD - {}", snap.world.players.len()),
+                px + 14.0 * u,
+                py + 10.0 * u,
+                fs * 1.1,
+                yellow,
+            );
+            let col_kills = px + panel_w - 190.0 * u;
+            let col_deaths = px + panel_w - 112.0 * u;
+            let col_score = px + panel_w - 16.0 * u;
+            let header_scale = fs * 0.82;
+            overlay.text_right("KILLS", col_kills, py + 13.0 * u, header_scale, dim);
+            overlay.text_right("DEATHS", col_deaths, py + 13.0 * u, header_scale, dim);
+            overlay.text_right("SCORE", col_score, py + 13.0 * u, header_scale, dim);
             for (index, player) in rows.iter().take(16).enumerate() {
                 let y = py + 38.0 * u + index as f32 * row_h;
                 let is_me = Some(player.id) == snap.my_id;
                 if is_me {
-                    overlay.rect(px + 6.0 * u, y - 2.0 * u, panel_w - 12.0 * u, row_h, [0.9, 0.75, 0.15, 0.18]);
+                    overlay.rect(
+                        px + 6.0 * u,
+                        y - 2.0 * u,
+                        panel_w - 12.0 * u,
+                        row_h,
+                        [0.9, 0.75, 0.15, 0.18],
+                    );
                 }
-                let color = if player.alive { white } else { [0.7, 0.72, 0.75, 0.85] };
-                let name: String = player.display_name().chars().take(20).collect();
-                let yaw_color = team_color(player.team, player.id);
-                overlay.rect(px + 14.0 * u, y + 3.0 * u, 6.0 * u, 10.0 * u, [yaw_color[0], yaw_color[1], yaw_color[2], 1.0]);
-                overlay.text(&name.to_ascii_uppercase(), px + 28.0 * u, y, fs * 0.9, color);
-                overlay.text_right(
-                    &format!("{:>5}  {:>6}  {:>5}", player.kills, player.deaths, player.score),
-                    px + panel_w - 14.0 * u,
+                let color = if player.alive {
+                    white
+                } else {
+                    [0.7, 0.72, 0.75, 0.85]
+                };
+                let name: String = player.display_name().chars().take(22).collect();
+                let swatch = team_color(player.team, player.id);
+                overlay.rect(
+                    px + 14.0 * u,
+                    y + 3.0 * u,
+                    6.0 * u,
+                    10.0 * u,
+                    [swatch[0], swatch[1], swatch[2], 1.0],
+                );
+                overlay.text(
+                    &name.to_ascii_uppercase(),
+                    px + 28.0 * u,
                     y,
                     fs * 0.9,
                     color,
                 );
+                overlay.text_right(&player.kills.to_string(), col_kills, y, fs * 0.9, color);
+                overlay.text_right(&player.deaths.to_string(), col_deaths, y, fs * 0.9, color);
+                overlay.text_right(&player.score.to_string(), col_score, y, fs * 0.9, color);
             }
         }
 
@@ -1047,7 +1164,7 @@ impl LiveWindow {
                 overlay.text_centered(&line, cx, cy - 10.0 * u + i as f32 * 18.0 * u, fs * 0.9, white);
             }
             overlay.text_centered("CLOSE WINDOW OR PRESS ESC", cx, cy + 62.0 * u, fs, dim);
-        } else if !self.captured && !self.chat_active && !snap.finished {
+        } else if !self.captured && !self.chat_active && !snap.finished && !scoreboard_open {
             let panel_w = 660.0 * u;
             let panel_h = 150.0 * u;
             overlay.rect(cx - panel_w * 0.5, cy - panel_h * 0.5, panel_w, panel_h, dark);
@@ -1083,7 +1200,7 @@ impl LiveWindow {
                     [1.0, 0.45, 0.35, 1.0],
                 );
             }
-        } else if snap.joined && !snap.alive && self.scene_loaded && !snap.finished {
+        } else if snap.joined && !snap.alive && self.scene_loaded && !snap.finished && !scoreboard_open {
             overlay.text_centered("YOU DIED", cx, cy - 46.0 * u, fs * 2.6, [1.0, 0.25, 0.2, 1.0]);
             overlay.text_centered(
                 "PRESS SPACE OR CLICK TO RESPAWN",
@@ -1170,7 +1287,7 @@ impl LiveWindow {
 
         let mut dynamic_vertices = Vec::with_capacity(8192);
         let mut dynamic_indices = Vec::with_capacity(16_384);
-        self.build_dynamic(&snap, &mut dynamic_vertices, &mut dynamic_indices);
+        self.build_dynamic(&snap, &camera, &mut dynamic_vertices, &mut dynamic_indices);
         let mut overlay = OverlayBuilder::new(width, height);
         self.build_hud(&mut overlay, &snap, &camera, aspect, width, height);
 
@@ -1452,5 +1569,44 @@ mod tests {
         assert!(glyph('Z').iter().any(|row| *row != 0));
         assert!(glyph('7').iter().any(|row| *row != 0));
         assert!(glyph('?').iter().any(|row| *row != 0));
+    }
+
+    #[test]
+    fn viewmodel_and_beam_emit_valid_geometry() {
+        let camera = Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+        };
+        let cube = TemplateMesh::cube();
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        append_viewmodel(
+            &mut vertices,
+            &mut indices,
+            &cube,
+            &camera,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(vertices.len(), 10 * 24);
+        assert_eq!(indices.len(), 10 * 36);
+        assert!(indices.iter().all(|i| (*i as usize) < vertices.len()));
+        // The viewmodel sits in front of the camera (negative Z at yaw 0).
+        assert!(vertices.iter().any(|v| v.pos[2] < -0.2));
+        assert!(vertices.iter().any(|v| v.pos[0] > 0.0 && v.pos[1] < 0.0));
+        let before = vertices.len();
+        append_beam(
+            &mut vertices,
+            &mut indices,
+            &cube,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, -5.0),
+            0.02,
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        assert_eq!(vertices.len(), before + 24);
+        assert!(indices.iter().all(|i| (*i as usize) < vertices.len()));
     }
 }
