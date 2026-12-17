@@ -74,6 +74,8 @@ Handshake after that:
 2. Client sends `clientReady` (`0x2f`) and `eventModifier` (`0x1b`), each a single byte.
 3. Server may send `27` (`eventModifier`) once.
 4. Client sends `ping` (`0x05`) about once per second; server echoes `ping` (`0x05`). This is also the heartbeat.
+5. Server sends `addPlayer` records, including the local player. The last four characters of the local player's `unique_id` are parsed as a base-36 `u16`; that value is the per-player `coords` XOR key.
+6. Client sends `requestRespawn` (`0x30`); server answers `respawn` (`0x2c`). While alive the client sends `syncMe` (`0x36`) with three 30 Hz samples every 100 ms.
 
 ### Binary encoding (current client)
 
@@ -88,7 +90,7 @@ Source: `OutBuffer` / `InBuffer` in `shellshock.js`.
 | float | 2 | signed int16 / 256 (fixed point, not IEEE) |
 | double | 4 | signed int32 / 1,048,576 |
 | rad | 2 | u16 / 8192 − π (angle) |
-| radU | 3 | u24 / 2,097,152 (unsigned angle) |
+| radU | 3 | u24 / 2,097,152 (yaw in radians; 0..~6.28 for view yaw) |
 | string | 1+n×2 | u8 length in UTF-16 code units, then each code unit as u16 LE |
 | longString | 2+n×2 | u16 length, then UTF-16LE code units |
 
@@ -101,7 +103,7 @@ Frames can contain **stacked packets**: several opcode+payload records back-to-b
 Live 1.2 quirks found in captures:
 
 - **`0x3e` (62) marker before `addPlayer`:** captured frames contain `3e 15 ...` where `15` is `addPlayer` (21). Some `addPlayer` packets appear without the marker. Decoder treats a lone `0x3e` followed by `0x15` as a one-byte marker and then parses `addPlayer`.
-- **`syncThem` is 33 bytes**, not 30: 3 samples × 8 bytes (see below).
+- **`syncThem` samples are 8 bytes** in live 1.2: `keys u8, keymask u8, yaw radU u24, pitch rad u16, scale u8` (yolkbot 1.5's 7-byte layout has no `keymask` byte).
 - **`metaGameState` in Spatula mode is 14 bytes** total including the opcode: 12 known bytes + 1 extra byte (observed `2f`), not 12+opcode.
 
 ## 4. Opcodes (`CommCode`)
@@ -142,6 +144,7 @@ All layouts are payload after the opcode byte.
 | 20 | socketReady | none |
 | 21 | addPlayer | see below (148–156 bytes depending on strings) |
 | 22 | removePlayer | `id u8` |
+| 0 | swapWeapon | `id u8, weaponIdx u8` (3 bytes total) |
 | 23 | fire | `id u8, pos x/y/z float, dir x/y/z float` (14 bytes total) |
 | 25 | throwGrenade | `id u8, pos x/y/z float, dir x/y/z float` (14 bytes total) |
 | 27 | eventModifier | none |
@@ -149,7 +152,7 @@ All layouts are payload after the opcode byte.
 | 29 | hitMe | `hp u8, dx float, dz float` |
 | 30 | collectItem | `playerId u8, type u8, applyToWeapon u8, id u16` (6 bytes total) |
 | 34 | chat | `id u8, flags u8, string` |
-| 35 | syncThem | `id u8, x/y/z float, climbing u8, 3 samples × 8 bytes` (33 bytes total) |
+| 35 | syncThem | `id u8, x/y/z float, climbing u8, 3 samples × 8 bytes` (33 bytes total; see sample layout below) |
 | 36 | syncAmmo | ammo update (not yet decoded) |
 | 37 | die | `killedId u8, killerId u8, u8, u8, damageCause u8` (6 bytes total) |
 | 43 | reload | `id u8` (2 bytes total) |
@@ -157,9 +160,10 @@ All layouts are payload after the opcode byte.
 | 45 | respawnDenied | none |
 | 47 | clientReady | none (client → server) |
 | 53 | metaGameState | mode-dependent; Spatula: `team1 u16, team2 u16, x/y/z float, controlledBy u8, controlledByTeam u8, extra u8` (14 bytes total) |
-| 54 | syncMe | `id u8, u8, serverStateIdx u8, x/y/z float, climbing u8, u8, u8` (13 bytes total) |
+| 54 | syncMe | `id u8, echoedLocalStateIdx u8, serverStateIdx u8, x/y/z float, climbing u8, 0x1e, 0xf0` (13 bytes total) |
 | 55 | explode | `itemType u8, item u16, x/y/z float, damage u8, radius float` (13 bytes total) |
 | 57 | musicInfo | longString |
+| 60 | challengeCompleted | `playerId u8, challengeId u8` (3 bytes total) |
 | 4 | observeGame | client → server, same body as joinGame without session? (not verified) |
 
 ### addPlayer (21) layout
@@ -179,14 +183,42 @@ u8  playerId
 i16 x, i16 y, i16 z      // fixed floats /256
 u8  climbing
 repeat 3 times (8 bytes each):
-  u8  controlKeys        // bit flags: Forward 1, Back 2, Left 4, Right 8, Jump 16, Fire 32, Melee 64, Scope 128
-  u24 yaw                // radU: u24 / 2,097,152
+  u8  controlKeys        // W=1, S=2, A=4, D=8, Space=16 (other bits exist, e.g. 0x20)
+  u8  keymask            // XOR table: W=0x70, S=0x90, A=0x09, D=0x07; combinations XOR
+  u24 yaw                // radU: u24 / 2,097,152 radians
   u16 pitch              // rad: u16 / 8192 - PI
-  u8  scale              // observed ~90..104
-  u8  reserved           // always 100 in capture; meaning not yet known
+  u8  scale              // usually 100
 ```
 
-Older docs (yolkbot 1.5.12) expect 7-byte samples; the live 1.2 server sends 8. Position fields match; the last byte of each sample is still unidentified.
+Live 1.2 adds the `keymask` byte to yolkbot 1.5's 7-byte sample. Example static-view sample: `00 00 0b 53 79 88 64 64` → keys 0, keymask 0, yaw 0x79530b/2^21 = 3.791 rad, pitch 0x6488/8192−π = 0.000 rad, scale 100.
+
+### Outgoing control packets (live 1.2)
+
+**`requestRespawn` (48)**: one byte `0x30`. Server replies with `respawn` (44) carrying spawn position and ammo; the local state indices reset (first following `syncMe` uses 0).
+
+**`syncMe` (54)**: 66-byte frame: `36 prevServerStateIdx localStateIdx` then 3 × 21-byte samples.
+
+```
+u8  opcode = 54
+u8  prevServerStateIdx     // last serverStateIdx from server syncMe reply; 0 after respawn
+u8  localStateIdx           // starts 0, increments by 3 each syncMe frame
+repeat 3 times (21 bytes each):
+  u8  keys                   // same bit flags as syncThem
+  u8  keymask                // XOR table: W=0x70, S=0x90, A=0x09, D=0x07
+  u8  shots                  // 1 on a fire tick, else 0
+  string coords              // length byte 8 + 8 UTF-16LE chars
+  u8  100                    // scale
+```
+
+The web client builds at 30 Hz and sends every 3 ticks (100 ms). The server `syncMe` reply echoes `localStateIdx` in payload byte 1 and returns its own `serverStateIdx` in byte 2; broadcast `syncThem` for the local player shows the accepted movement and view.
+
+**`coords` view string** (recovered from live `render_bg.wasm` functions 614/809):
+
+1. `yaw_q = clamp(round(yaw / 2π × 65535), 0, 65535)` and `pitch_q = clamp(round((pitch + 1.5) / 3 × 32767), 0, 65535)`.
+2. `coords_key` = base-36 value of the last four characters of the local player's `unique_id` (case-insensitive, `u16`; overflow or bad characters → 0). Example: unique_id ending `10z5` → key `0xbb31`; ending `17hu` → `0xdc32`.
+3. Let `A = yaw_q`, `B = pitch_q`, `C = coords_key ^ yaw_q`; pack three 16-bit words into 8 characters from alphabet `ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/` (exact bit packing in `src/control.rs`, `encode_coords_words`).
+
+Verified against 750 captured outgoing samples from three sessions (`input_probe`, `view_probe`, `play_live2`) with zero encode/decode mismatches.
 
 ### metaGameState (53) in Spatula mode
 

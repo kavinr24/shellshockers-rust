@@ -28,9 +28,9 @@ Rendering, input, physics and UI come after the network layer is reliable.
 - Live network analysis done: matchmaker, region probe, services auth and a full live game connection were captured.
 - Python tools exist for capture, inspection and guest session bootstrap.
 - Rust crate `shellshockers-rs` joins a live public game: matchmaker region list + ping probes + `gameFound`, binary `joinGame` handshake, `clientReady` + `eventModifier`, 1 s ping loop and live packet decoding.
-- Verified live 2026-12-16: joined Spatula matches as `RustyEgg174`, decoded 1,380 packets from 1,333 frames in 15 s with 0 decode errors and ~21 ms ping.
-- Matchmaker needs browser-like `Origin` and `User-Agent` headers; without them it closes the socket with code 4444.
-- Not started: rendering, input, outgoing movement/combat actions, game simulation, menus, full game-mode coverage.
+- Active control milestone works live: `requestRespawn`, live 1.2 `coords` view encoder, 30 Hz `syncMe` samples (10 Hz sends), server `syncMe` acks and `syncThem` movement are decoded and logged. Verified 2026-12-16 with `--move --yaw 0 --pitch 0`: server moved player #14 forward until blocked, then after death auto-respawned and moved again.
+- Matchmaker needs browser-like `Origin` and `User-Agent` headers; without them it closes the socket with code 4444. Guest sessions expire; refresh with `tools/get_session.py`.
+- Not started: rendering, interactive input, local prediction, combat actions (fire/reload/grenade/melee/chat), full world model, menus, full game-mode coverage.
 
 ## Repo layout
 
@@ -53,6 +53,9 @@ python tools/get_session.py --out analysis/session.json
 
 # run the Rust client against live servers
 cargo run -- --session analysis/session.json --seconds 20
+
+# live movement test (respawn + 30 Hz syncMe, hold W)
+cargo run -- --session analysis/session.json --seconds 18 --move --yaw 0 --pitch 0
 
 # re-capture browser traffic
 python tools/capture_web.py "https://shellshock.io/" --seconds 8 --click "button.play-button" --wait-after-click 25 --out analysis/captures/gamejoin.json

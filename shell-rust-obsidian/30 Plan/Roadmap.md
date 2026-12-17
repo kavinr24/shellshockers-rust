@@ -9,7 +9,7 @@
 - [x] Parse a 2,648-byte stacked frame completely (15 addPlayer + 28 spawnItem).
 - [x] Capture tools and guest session helper.
 
-## M1 — Rust headless client joins a live game (current)
+## M1 — Rust headless client joins a live game (done)
 
 - [x] Protocol buffer reader/writer with unit tests.
 - [x] CommCode table and stacked-frame decoder.
@@ -19,12 +19,15 @@
 - [x] Decode live packets and print player/event summary.
 - [x] Run live and confirm a full join + decoded traffic: 1,380 packets from 1,333 frames in 15 s, 0 decode errors, ~21 ms ping (2026-12-16).
 
-## M2 — Movement and player control (next)
+## M2 — Movement and player control (current)
 
-- [ ] Add an action module for outgoing packets (`syncMe`, `requestRespawn`, `keepAlive`, chat).
-- [ ] `syncMe` outgoing packets (position + view + key bits), local prediction basics.
-- [ ] `requestRespawn`, `respawn`, `keepAlive` loop.
-- [ ] Decode all 3 sync samples correctly (identify last byte).
+- [x] Action module (`src/control.rs`): keymask, `requestRespawn`, `syncMe` builder.
+- [x] `syncMe` outgoing packets with live `coords` view encoder and per-player key from own `unique_id`.
+- [x] `requestRespawn` / `respawn` flow with automatic retry after death.
+- [x] Decode live `syncThem` samples: keys, keymask, yaw24, pitch16, scale.
+- [x] Live verify movement: server accepted view/keys and moved player #14 forward until blocked (2026-12-16).
+- [ ] Local movement/camera input and prediction basics.
+- [ ] Separate `keepAlive` loop and chat action.
 - [ ] Map out `syncAmmo`, `gameAction`, `gameOptions`, `beginShellStreak`, `endShellStreak`.
 
 ## M3 — Combat and actions

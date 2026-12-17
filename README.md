@@ -6,7 +6,7 @@ A Rust desktop-client rewrite of Shell Shockers, built to speak the real live ne
 
 Milestone 1 is working live: headless Rust network client — guest session → matchmaker region pings → `gameFound` → game server handshake (`joinGame`, `clientReady`, `eventModifier`) → 1 s ping loop → live packet decoding.
 
-Verified 2026-12-16: joined public Spatula matches, decoded 1,380 packets from 1,333 frames in 15 s with 0 decode errors (~21 ms ping). Rendering, input and outgoing actions are next.
+Milestone 2 active control is working live too: `requestRespawn`, live 1.2 `coords` view encoding, and 30 Hz movement samples sent in `syncMe` every 100 ms. Verified 2026-12-16 with `--move`: joined Spatula matches, respawned, and the server moved the player in the requested view direction; own `syncThem` echoed the accepted keys and view (`yaw=0.79 pitch=0.09` on the second run, 211 packets, 0 decode errors). Rendering and interactive input are next.
 
 Research and protocol notes are in the Obsidian vault: `shell-rust-obsidian/` (start at `Welcome.md`).
 Agent/project context for coding tools: `AGENTS.md`.
@@ -24,7 +24,7 @@ cargo build
 cargo run -- --session analysis/session.json --seconds 20
 ```
 
-Options: `--region uswest`, `--game-type 2` (0 FFA, 1 Teams, 2 Spatula, 3 KOTC), `--name <name>`, `--list-regions`.
+Options: `--region uswest`, `--game-type 2` (0 FFA, 1 Teams, 2 Spatula, 3 KOTC), `--name <name>`, `--list-regions`, `--control` (respawn + `syncMe`), `--move` (hold W; implies `--control`), `--yaw <rad>`, `--pitch <rad>`.
 
 ## Tools
 
@@ -37,5 +37,5 @@ Raw captures and `analysis/session.json` are git-ignored. Do not commit session 
 
 ## Layout
 
-- `src/` — Rust client (`buffer`, `protocol`, `session`, `matchmaker`, `game`).
+- `src/` — Rust client (`buffer`, `protocol`, `session`, `matchmaker`, `control`, `game`).
 - `shell-rust-obsidian/` — context notes, protocol reference, wire captures, roadmap, session logs.

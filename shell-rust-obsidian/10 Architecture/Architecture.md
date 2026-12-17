@@ -34,7 +34,8 @@ Rust client
 | `src/protocol.rs` | `CommCode` table, packet structs, stacking-aware `Decoder` for server frames |
 | `src/session.rs` | Loads the saved guest session JSON |
 | `src/matchmaker.rs` | Region list, ping probes, `findGame` / `gameFound` JSON over WebSocket |
-| `src/game.rs` | Game socket connect, `joinGame` handshake, ping loop, packet logging/stats |
+| `src/control.rs` | Live 1.2 outgoing control: `keymask`, `coords` view encoder, `coords_key`, `syncMe` and `requestRespawn` builders |
+| `src/game.rs` | Game socket connect, handshake, ping loop, respawn + 30 Hz `syncMe` loop, packet logging/stats |
 | `src/main.rs` | Small CLI, wires the flow together |
 
 ## Design decisions
@@ -48,7 +49,7 @@ Rust client
 
 ## Planned layers
 
-1. **Network core** (now): join, receive, decode, keepalive, basic outgoing actions.
+1. **Network core** (now): join, receive, decode, keepalive, basic outgoing actions (respawn + movement + view are working live).
 2. **World model:** players, positions, weapons, ammo, items, game state per mode.
 3. **Input/controller:** mouse/keyboard to `syncMe` key bits and view angles.
 4. **Render/audio:** native GPU renderer for maps, eggs and effects (engine choice TBD).
