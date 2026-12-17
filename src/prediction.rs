@@ -1,7 +1,9 @@
 //! Client-side movement prediction for the local player.
 //!
-//! The predictor advances a dead-reckoning position at 30 Hz from the held
-//! movement keys and view yaw, using the live map collision grid.
+//! The predictor advances a dead-reckoning position from the held movement
+//! keys and view yaw, using the live map collision grid. The live 3D window
+//! steps it every rendered frame with the real frame time (`step_realtime`);
+//! headless and terminal modes step once per 30 Hz tick (`step`).
 //! Server `syncMe` acks reference an earlier local state index: the predictor
 //! rewinds to the server position for that state and replays the unacked
 //! inputs after it. This keeps movement smooth without pulling the player
@@ -19,8 +21,10 @@ pub const MOVE_SPEED: f32 = 1.55;
 pub const SNAP_DISTANCE: f32 = 1.0;
 /// Blend factor used only by the legacy no-ack reconcile path.
 pub const CORRECTION_BLEND: f32 = 0.35;
-/// Kept for about 10 seconds of 30 Hz inputs.
-const HISTORY_CAP: usize = 300;
+/// Kept for about 5 seconds of 240 Hz fine steps (or 40 seconds of 30 Hz steps).
+const HISTORY_CAP: usize = 1200;
+/// Longest fine step for real-time frame stepping (about 1.3 cm of movement).
+const MAX_REALTIME_STEP: f32 = 1.0 / 120.0;
 
 pub fn forward_from_yaw(yaw: f32) -> (f32, f32) {
     (-yaw.sin(), -yaw.cos())
@@ -141,6 +145,24 @@ impl LocalPredictor {
         }
         let next_idx = self.state_idx.wrapping_add(1);
         self.simulate_and_record(dt, yaw, keys, next_idx);
+    }
+
+    /// Advance prediction by the real frame time with the given view and keys.
+    ///
+    /// The live window calls this once per rendered frame. `dt` is split into
+    /// substeps no longer than `MAX_REALTIME_STEP` so fast frames or long
+    /// hitches keep wall-clock speed and wall collision stays accurate. Each
+    /// substep uses the real `dt`, so the predicted position moves at the same
+    /// rate as the clock and the server, with no fixed-step drift.
+    pub fn step_realtime(&mut self, dt: f32, yaw: f32, keys: u8) {
+        if !self.initialized || dt <= 0.0 {
+            return;
+        }
+        let steps = (dt / MAX_REALTIME_STEP).ceil().max(1.0) as usize;
+        let sub_dt = dt / steps as f32;
+        for _ in 0..steps {
+            self.step_fine(sub_dt, yaw, keys);
+        }
     }
 
     /// Close the current outgoing 30 Hz sample after its fine steps.
@@ -366,6 +388,54 @@ mod tests {
         assert!((p.predicted.z - (server3.z - tail)).abs() < 1e-4);
         assert!((p.predicted.z - (after_tail.z - 0.02)).abs() < 1e-4);
         assert_eq!(p.snaps, 0);
+    }
+
+    #[test]
+    fn realtime_steps_follow_wall_clock_time_at_any_frame_rate() {
+        for fps in [30.0f32, 60.0, 144.0, 240.0] {
+            let mut p = LocalPredictor::default();
+            let start = origin();
+            p.reset(start);
+            let dt = 1.0 / fps;
+            let frames = fps.round() as usize;
+            for _ in 0..frames {
+                p.step_realtime(dt, 0.0, KEY_FORWARD);
+            }
+            let moved = start.z - p.predicted.z;
+            assert!(
+                (moved - MOVE_SPEED).abs() < 0.002,
+                "fps={fps} moved={moved}"
+            );
+            // Every frame moves the same small amount (smooth camera motion).
+            let before = p.predicted;
+            p.step_realtime(dt, 0.0, KEY_FORWARD);
+            let per_frame = before.z - p.predicted.z;
+            assert!((per_frame - MOVE_SPEED * dt).abs() < 0.001, "fps={fps} per_frame={per_frame}");
+        }
+    }
+
+    #[test]
+    fn realtime_substeps_keep_collision_and_replay_acks() {
+        let manifest = MapManifest::parse(
+            r#"{"width": 4, "height": 9, "depth": 4, "data": {
+                "generic.dirt.full": [{"x": 1, "y": 5, "z": 1}]
+            }}"#,
+        )
+        .unwrap();
+        let mut p = LocalPredictor::default();
+        p.collision = Some(Arc::new(CollisionGrid::from_manifest(&manifest)));
+        let start = Vec3 {
+            x: 1.5,
+            y: 5.0,
+            z: 2.5,
+        };
+        p.reset(start);
+        // A long 100 ms frame must not tunnel through the wall at z in [1, 2].
+        p.step_realtime(0.1, 0.0, KEY_FORWARD);
+        assert!(p.predicted.z >= 2.0 + PLAYER_RADIUS - 1e-4);
+        p.advance_sample();
+        assert!(!p.reconcile(start, Some(0), false));
+        assert!(p.predicted.z >= 2.0 + PLAYER_RADIUS - 1e-4);
     }
 
     #[test]

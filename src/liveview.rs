@@ -8,6 +8,7 @@ use crate::collision::CollisionGrid;
 use crate::control::{
     KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SCOPE,
 };
+use crate::guns::{self, GunModel};
 use crate::input::ImmediateAction;
 use crate::live::{LiveStats, SharedLive};
 use crate::mapdata::MeshVertex;
@@ -19,7 +20,7 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
@@ -30,6 +31,12 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 const MOUSE_SENSITIVITY: f32 = 0.0023;
 /// Eye height above the player's egg centre (`pos.y` is the egg centre).
 const EYE_HEIGHT: f32 = 0.22;
+/// Hard frame-rate cap for the live window.
+const TARGET_FPS: f32 = 240.0;
+/// Frame interval for [`TARGET_FPS`] (about 4.167 ms).
+const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 240);
+/// Spin the last part of each frame wait for steady pacing.
+const SPIN_WAIT: Duration = Duration::from_micros(700);
 
 #[derive(Debug, Clone)]
 struct Snapshot {
@@ -53,8 +60,12 @@ impl Snapshot {
             world: view.world.clone(),
             joined: view.joined,
             alive: view.alive,
-            predicted: Vec3::new(view.predicted.x, view.predicted.y, view.predicted.z),
-            predicted_ready: view.predicted_ready,
+            predicted: Vec3::new(
+                view.predictor.predicted.x,
+                view.predictor.predicted.y,
+                view.predictor.predicted.z,
+            ),
+            predicted_ready: view.predictor.initialized,
             stats: view.stats.clone(),
             status: view.status.clone(),
             finished: view.finished,
@@ -129,6 +140,7 @@ impl TemplateMesh {
         }
         Self { vertices, indices }
     }
+
 }
 
 fn append_template(
@@ -226,63 +238,6 @@ fn append_beam(
         Vec4::new(mid.x, mid.y, mid.z, 1.0),
     );
     append_template(vertices, indices, cube, xform, color);
-}
-
-/// First-person EggK-47 viewmodel built from camera-space boxes.
-fn append_viewmodel(
-    vertices: &mut Vec<MeshVertex>,
-    indices: &mut Vec<u32>,
-    cube: &TemplateMesh,
-    camera: &Camera,
-    recoil: f32,
-    bob_x: f32,
-    bob_y: f32,
-    muzzle: bool,
-) {
-    let forward = camera.forward();
-    let right = camera.right_flat();
-    let up = right.cross(forward).normalize_or(Vec3::Y);
-    let back = -forward;
-    let blue = [0.04, 0.22, 0.95, 1.0];
-    let dark = [0.025, 0.03, 0.045, 1.0];
-    let purple = [0.24, 0.05, 0.55, 1.0];
-    let hand = [0.24, 0.82, 0.18, 1.0];
-    let orange = [1.0, 0.40, 0.04, 1.0];
-
-    let mut add = |cx: f32, cy: f32, cz: f32, sx: f32, sy: f32, sz: f32, color: [f32; 4]| {
-        let origin = camera.pos
-            + right * (cx + bob_x)
-            + up * (cy + bob_y)
-            + forward * (cz - recoil);
-        let xform = Mat4::from_cols(
-            Vec4::new(right.x, right.y, right.z, 0.0) * sx,
-            Vec4::new(up.x, up.y, up.z, 0.0) * sy,
-            Vec4::new(back.x, back.y, back.z, 0.0) * sz,
-            Vec4::new(origin.x, origin.y, origin.z, 1.0),
-        );
-        append_template(vertices, indices, cube, xform, color);
-    };
-    // Rear stock, receiver, front handguard.
-    add(0.30, -0.29, 0.25, 0.12, 0.14, 0.22, blue);
-    add(0.30, -0.27, 0.50, 0.15, 0.17, 0.40, blue);
-    add(0.30, -0.27, 0.78, 0.13, 0.15, 0.30, blue);
-    // Top rail, barrel, orange sight block.
-    add(0.30, -0.18, 0.83, 0.09, 0.07, 0.50, dark);
-    add(0.30, -0.18, 1.12, 0.055, 0.055, 0.30, dark);
-    add(0.30, -0.13, 0.98, 0.075, 0.055, 0.10, orange);
-    // Magazine, grip, and egg hands.
-    add(0.30, -0.46, 0.60, 0.11, 0.27, 0.16, purple);
-    add(0.285, -0.40, 0.46, 0.13, 0.16, 0.18, purple);
-    add(0.26, -0.34, 0.82, 0.19, 0.13, 0.20, hand);
-    add(0.26, -0.37, 0.42, 0.16, 0.15, 0.18, hand);
-    if muzzle {
-        let hot = [1.0, 0.88, 0.30, 1.0];
-        let flame = [1.0, 0.52, 0.08, 1.0];
-        add(0.30, -0.18, 1.32, 0.13, 0.13, 0.12, hot);
-        add(0.30, -0.18, 1.36, 0.28, 0.045, 0.07, flame);
-        add(0.30, -0.18, 1.36, 0.045, 0.28, 0.07, flame);
-        add(0.30, -0.18, 1.27, 0.065, 0.065, 0.22, hot);
-    }
 }
 
 // ---- 2D HUD overlay -------------------------------------------------------
@@ -520,8 +475,13 @@ struct LiveWindow {
     reload_until: f32,
     frame_dt: f32,
     last_frame: Instant,
+    next_frame: Instant,
+    log_timer: f32,
+    log_max_dt: f32,
     time: f32,
     fps: f32,
+    fps_frames: u32,
+    fps_elapsed: f32,
     windowed_title: String,
 }
 
@@ -551,15 +511,25 @@ impl LiveWindow {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
+        // No vsync: Fifo present mode locked the window to the monitor's 60 Hz
+        // refresh. Mailbox/Immediate let the loop run at the 240 FPS cap.
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+            wgpu::PresentMode::Immediate
+        } else {
+            wgpu::PresentMode::AutoNoVsync
+        };
+        println!("[live] present mode: {present_mode:?} (frame cap {TARGET_FPS:.0} fps)");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
         let placeholder = SceneData::placeholder();
@@ -607,10 +577,15 @@ impl LiveWindow {
             last_vitals_ready: false,
             damage_flash_until: 0.0,
             reload_until: 0.0,
-            frame_dt: 1.0 / 60.0,
+            frame_dt: 1.0 / TARGET_FPS,
             last_frame: Instant::now(),
+            next_frame: Instant::now(),
+            log_timer: 0.0,
+            log_max_dt: 0.0,
             time: 0.0,
-            fps: 60.0,
+            fps: 0.0,
+            fps_frames: 0,
+            fps_elapsed: 0.0,
             windowed_title: String::new(),
         })
     }
@@ -707,14 +682,58 @@ impl LiveWindow {
         view.input.set_view(self.yaw as f64, self.pitch as f64);
     }
 
+    /// Advance local prediction by the real frame time on the render thread.
+    /// The camera then moves every rendered frame instead of waiting for a
+    /// fixed network-task timer (which caused uneven steps and corrections).
+    fn step_prediction(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        let mut view = self.live.lock();
+        if view.predictor.collision.is_none() {
+            if let Some(collision) = &self.collision {
+                view.predictor.collision = Some(collision.clone());
+            }
+        }
+        if !view.joined || !view.alive || !view.predictor.initialized {
+            return;
+        }
+        let keys = view.input.keys();
+        let yaw = view.input.yaw as f32;
+        view.predictor.step_realtime(dt, yaw, keys);
+    }
+
     fn update(&mut self, dt: f32) {
         self.time += dt;
         self.frame_dt = dt;
         self.shot_kick = (self.shot_kick - dt * 9.0).max(0.0);
         self.sync_input();
+        self.step_prediction(dt);
         if dt > 0.0 {
-            let instant_fps = 1.0 / dt;
-            self.fps = self.fps * 0.9 + instant_fps * 0.1;
+            self.fps_elapsed += dt;
+            self.fps_frames += 1;
+            if self.fps_elapsed >= 0.25 {
+                self.fps = self.fps_frames as f32 / self.fps_elapsed;
+                self.fps_elapsed = 0.0;
+                self.fps_frames = 0;
+            }
+        }
+        self.log_timer += dt;
+        self.log_max_dt = self.log_max_dt.max(dt);
+        if self.log_timer >= 2.0 {
+            self.log_timer = 0.0;
+            let max_dt = std::mem::take(&mut self.log_max_dt);
+            let view = self.live.lock();
+            if view.joined {
+                println!(
+                    "[live] fps={:.0} frame_ms={:.2} max_frame_ms={:.2} predErr={:.3} snaps={}",
+                    self.fps,
+                    self.frame_dt * 1000.0,
+                    max_dt * 1000.0,
+                    view.stats.last_prediction_error,
+                    view.stats.prediction_snaps
+                );
+            }
         }
     }
 
@@ -800,11 +819,16 @@ impl LiveWindow {
                     (self.time * 2.0).cos() * 0.003,
                 )
             };
-            append_viewmodel(
+            let gun_model = snap
+                .world
+                .local()
+                .map(|player| GunModel::from_player(player.class_idx, player.active_slot))
+                .unwrap_or(GunModel::EggK47);
+            guns::append_viewmodel(
                 vertices,
                 indices,
-                &self.cube,
                 camera,
+                gun_model,
                 recoil,
                 bob_x,
                 bob_y,
@@ -848,16 +872,20 @@ impl LiveWindow {
                 beak_xform,
                 [1.0, 0.42, 0.04, 1.0],
             );
-            // Simple gun barrel along the view direction.
-            let gun_xform = Mat4::from_translation(center + forward * 0.46 + Vec3::new(0.0, 0.06, 0.0))
-                * Mat4::from_rotation_y(yaw)
-                * Mat4::from_scale(Vec3::new(0.09, 0.10, 0.55));
-            append_template(
+            // Detailed held gun for this player's loadout and active slot.
+            let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+            let gun_origin =
+                center + forward * 0.40 + right * 0.38 + Vec3::new(0.0, 0.14, 0.0);
+            let gun_model = GunModel::from_player(player.class_idx, player.active_slot);
+            guns::append_gun_model(
                 vertices,
                 indices,
-                &self.cube,
-                gun_xform,
-                [0.12, 0.13, 0.16, 1.0],
+                gun_model,
+                gun_origin,
+                right,
+                Vec3::Y,
+                forward,
+                0.60 * scale_factor,
             );
             if is_me && self.topdown {
                 // Bright base marker and forward aim dots for the local egg.
@@ -1645,7 +1673,7 @@ impl LiveWindow {
         }
 
         // Smooth remote player positions between server sync updates.
-        let dt = self.frame_dt.clamp(1.0 / 240.0, 0.1);
+        let dt = self.frame_dt.clamp(0.0005, 0.1);
         let alpha = 1.0 - (-14.0 * dt).exp();
         self.remote_pos.retain(|id, _| {
             snap.world
@@ -2025,16 +2053,35 @@ impl ApplicationHandler for LiveApp {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = self.state.as_mut() {
-            let now = Instant::now();
-            let dt = now
-                .duration_since(state.last_frame)
-                .as_secs_f32()
-                .clamp(0.0, 0.1);
-            state.last_frame = now;
-            state.update(dt);
-            state.window.request_redraw();
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        // Present mode has no vsync, so pace frames to the 240 FPS cap here.
+        // Sleep most of the wait, then spin briefly for a steady interval.
+        let target = state.next_frame;
+        let now = Instant::now();
+        if now < target {
+            let remaining = target - now;
+            if remaining > SPIN_WAIT {
+                std::thread::sleep(remaining - SPIN_WAIT);
+            }
+            while Instant::now() < target {
+                std::hint::spin_loop();
+            }
         }
+        let now = Instant::now();
+        let dt = now
+            .duration_since(state.last_frame)
+            .as_secs_f32()
+            .clamp(0.0, 0.1);
+        state.last_frame = now;
+        state.next_frame += FRAME_INTERVAL;
+        if state.next_frame <= now {
+            // Fell behind by a full frame: restart the cadence from now.
+            state.next_frame = now + FRAME_INTERVAL;
+        }
+        state.update(dt);
+        state.window.request_redraw();
     }
 }
 
@@ -2111,32 +2158,10 @@ mod tests {
     }
 
     #[test]
-    fn viewmodel_and_beam_emit_valid_geometry() {
-        let camera = Camera {
-            pos: Vec3::ZERO,
-            yaw: 0.0,
-            pitch: 0.0,
-        };
+    fn beam_emits_valid_geometry() {
         let cube = TemplateMesh::cube();
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        append_viewmodel(
-            &mut vertices,
-            &mut indices,
-            &cube,
-            &camera,
-            0.0,
-            0.0,
-            0.0,
-            true,
-        );
-        assert_eq!(vertices.len(), 14 * 24);
-        assert_eq!(indices.len(), 14 * 36);
-        assert!(indices.iter().all(|i| (*i as usize) < vertices.len()));
-        // The viewmodel sits in front of the camera (negative Z at yaw 0).
-        assert!(vertices.iter().any(|v| v.pos[2] < -0.2));
-        assert!(vertices.iter().any(|v| v.pos[0] > 0.0 && v.pos[1] < 0.0));
-        let before = vertices.len();
         append_beam(
             &mut vertices,
             &mut indices,
@@ -2146,7 +2171,8 @@ mod tests {
             0.02,
             [1.0, 1.0, 1.0, 1.0],
         );
-        assert_eq!(vertices.len(), before + 24);
+        assert_eq!(vertices.len(), 24);
+        assert_eq!(indices.len(), 36);
         assert!(indices.iter().all(|i| (*i as usize) < vertices.len()));
     }
 }

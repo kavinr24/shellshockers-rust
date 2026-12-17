@@ -8,6 +8,7 @@ mod buffer;
 mod collision;
 mod control;
 mod game;
+mod guns;
 mod input;
 mod live;
 mod liveview;

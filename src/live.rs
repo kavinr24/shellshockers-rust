@@ -6,7 +6,7 @@
 
 use crate::collision::CollisionGrid;
 use crate::input::PlayerInput;
-use crate::protocol::Vec3;
+use crate::prediction::LocalPredictor;
 use crate::world::World;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -36,8 +36,9 @@ pub struct LiveView {
     pub joined: bool,
     pub alive: bool,
     pub my_player_id: Option<u8>,
-    pub predicted: Vec3,
-    pub predicted_ready: bool,
+    /// Local movement predictor. The live window steps it every frame with
+    /// real frame time; the network task closes samples and applies acks.
+    pub predictor: LocalPredictor,
     pub map_idx: Option<u8>,
     pub map_dir: Option<PathBuf>,
     pub map_error: Option<String>,
@@ -59,8 +60,7 @@ impl Default for LiveView {
             joined: false,
             alive: false,
             my_player_id: None,
-            predicted: Vec3::default(),
-            predicted_ready: false,
+            predictor: LocalPredictor::default(),
             map_idx: None,
             map_dir: None,
             map_error: None,

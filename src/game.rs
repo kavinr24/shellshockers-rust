@@ -220,11 +220,10 @@ pub async fn run_game(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // consume the immediate first tick
     let mut sync_tick = tokio::time::interval(Duration::from_nanos(33_333_333));
-    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Burst catches up late ticks so the average send rate stays 30 Hz and the
+    // server sees the same movement speed as the render-thread prediction.
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
     sync_tick.tick().await; // consume the immediate first tick
-    let mut pred_tick = tokio::time::interval(Duration::from_micros(8_333));
-    pred_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    pred_tick.tick().await; // consume the immediate first tick
     let mut keepalive_tick =
         tokio::time::interval(opts.keepalive.unwrap_or(Duration::from_secs(15)));
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -248,22 +247,6 @@ pub async fn run_game(
                 glog!("[game] run duration reached, closing socket");
                 let _ = ws.close(None).await;
                 break;
-            }
-            _ = pred_tick.tick(), if opts.control && joined && live.is_some() => {
-                if alive {
-                    let shared = live.as_ref().expect("live checked above");
-                    let (keys, yaw, collision) = {
-                        let view = shared.lock();
-                        (view.input.keys(), view.input.yaw as f32, view.collision.clone())
-                    };
-                    if collision.is_some() {
-                        predictor.collision = collision;
-                    }
-                    predictor.step_fine(1.0 / 120.0, yaw, keys);
-                    let mut view = shared.lock();
-                    view.predicted = predictor.predicted;
-                    view.predicted_ready = predictor.initialized;
-                }
             }
             _ = ui_tick.tick(), if play || live.is_some() => {
                 if play {
@@ -297,8 +280,6 @@ pub async fn run_game(
                         view.joined = joined;
                         view.alive = alive;
                         view.my_player_id = my_player_id;
-                        view.predicted = predictor.predicted;
-                        view.predicted_ready = predictor.initialized;
                         view.stats = LiveStats {
                             frames_received: stats.frames_received,
                             packets_decoded: stats.packets_decoded,
@@ -328,15 +309,14 @@ pub async fn run_game(
             }
             _ = sync_tick.tick(), if opts.control && joined => {
                 if let Some(shared) = &live {
-                    let (next, collision) = {
-                        let mut view = shared.lock();
-                        let next = view.input.clone();
-                        view.input.clear_actions();
-                        (next, view.collision.clone())
-                    };
-                    input = next;
-                    if collision.is_some() {
-                        predictor.collision = collision;
+                    let mut view = shared.lock();
+                    input = view.input.clone();
+                    view.input.clear_actions();
+                    if view.predictor.collision.is_none() {
+                        let collision = view.collision.clone();
+                        if collision.is_some() {
+                            view.predictor.collision = collision;
+                        }
                     }
                 }
                 if let Some(runner) = script.as_mut() {
@@ -370,10 +350,10 @@ pub async fn run_game(
                 }
                 if alive {
                     if let Some(key) = coords_key {
-                        if live.is_some() {
-                            // The 120 Hz prediction tick already moved the player;
+                        if let Some(shared) = &live {
+                            // The window already stepped prediction every frame;
                             // close this 30 Hz wire sample for ack mapping.
-                            predictor.advance_sample();
+                            shared.lock().predictor.advance_sample();
                         } else {
                             predictor.step(1.0 / 30.0, input.yaw as f32, input.keys());
                         }
@@ -501,7 +481,10 @@ pub async fn run_game(
                                                         .map(|manifest| Arc::new(CollisionGrid::from_manifest(&manifest)));
                                                     let mut view = shared_assets.lock();
                                                     view.map_dir = Some(dir);
-                                                    view.collision = collision;
+                                                    view.collision = collision.clone();
+                                                    if let Some(grid) = collision {
+                                                        view.predictor.collision = Some(grid);
+                                                    }
                                                     view.status = "Playing".to_string();
                                                 }
                                                 Err(err) => {
@@ -641,14 +624,21 @@ pub async fn run_game(
                                 Packet::SyncMe(s) => {
                                     if opts.control {
                                         last_server_state_idx = s.server_state_idx;
-                                        predictor.reconcile(s.pos, Some(s.local_state_idx), false);
-                                        stats.last_prediction_error = predictor.last_error;
-                                        stats.prediction_snaps = predictor.snaps;
+                                        let (pred_err, pred_snaps) = if let Some(shared) = &live {
+                                            let mut view = shared.lock();
+                                            view.predictor.reconcile(s.pos, Some(s.local_state_idx), false);
+                                            (view.predictor.last_error, view.predictor.snaps)
+                                        } else {
+                                            predictor.reconcile(s.pos, Some(s.local_state_idx), false);
+                                            (predictor.last_error, predictor.snaps)
+                                        };
+                                        stats.last_prediction_error = pred_err;
+                                        stats.prediction_snaps = pred_snaps;
                                         ack_logs += 1;
                                         if ack_logs <= 3 || ack_logs % 10 == 0 {
                                             glog!(
                                                 "[game] syncMe ack t={:.2} local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{} predErr={:.2}",
-                                                run_start.elapsed().as_secs_f32(), s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store, predictor.last_error
+                                                run_start.elapsed().as_secs_f32(), s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store, pred_err
                                             );
                                         }
                                     } else {
@@ -702,7 +692,16 @@ pub async fn run_game(
                                         local_state_idx = 0;
                                         last_server_state_idx = 0;
                                         pending_samples.clear();
-                                        predictor.reset(r.pos);
+                                        if let Some(shared) = &live {
+                                            let mut view = shared.lock();
+                                            view.predictor.reset(r.pos);
+                                            if view.predictor.collision.is_none() {
+                                                let collision = view.collision.clone();
+                                                view.predictor.collision = collision;
+                                            }
+                                        } else {
+                                            predictor.reset(r.pos);
+                                        }
                                         self_sync_logs = 0;
                                         ack_logs = 0;
                                         if opts.control {
@@ -847,8 +846,6 @@ pub async fn run_game(
         let mut view = shared.lock();
         view.joined = joined;
         view.alive = alive;
-        view.predicted = predictor.predicted;
-        view.predicted_ready = predictor.initialized;
         view.world = world.clone();
         view.finished = true;
         if view.error.is_none() {
