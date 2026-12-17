@@ -7,6 +7,7 @@
 use crate::protocol::{self, AddPlayer, GameJoined, GameOptions, KotcState, Packet, Vec3};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
 
 const MAX_FEED: usize = 24;
 const MAX_SHOTS: usize = 48;
@@ -244,6 +245,8 @@ pub struct Tracer {
     pub player_id: u8,
     pub origin: Vec3,
     pub dir: Vec3,
+    #[serde(skip)]
+    pub born: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -253,6 +256,8 @@ pub struct ExplosionEvent {
     pub pos: Vec3,
     pub damage: u8,
     pub radius: f32,
+    #[serde(skip)]
+    pub born: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -468,6 +473,7 @@ impl World {
                     player_id: f.player_id,
                     origin: f.origin,
                     dir: f.dir,
+                    born: Some(Instant::now()),
                 });
                 while self.shots.len() > MAX_SHOTS {
                     self.shots.pop_front();
@@ -636,6 +642,7 @@ impl World {
                     pos: e.pos,
                     damage: e.damage,
                     radius: e.radius,
+                    born: Some(Instant::now()),
                 });
                 while self.explosions.len() > MAX_EXPLOSIONS {
                     self.explosions.pop_front();

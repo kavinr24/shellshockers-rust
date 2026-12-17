@@ -3,10 +3,13 @@
 //! Flow: saved guest session -> matchmaker region list + ping -> findGame ->
 //! game server joinGame handshake -> decode and log live packets.
 
+mod assets;
 mod buffer;
 mod control;
 mod game;
 mod input;
+mod live;
+mod liveview;
 mod mapdata;
 mod maps;
 mod matchmaker;
@@ -44,6 +47,7 @@ OPTIONS:
   --class <0-6>        Loadout/class index (default: 0)
   --seconds <n>        How long to stay in the game (default: 20; with --play: until Esc)
   --play               Playable terminal mode: keyboard, HUD, radar, chat, scoreboard
+  --play3d             3D desktop game window (live network, mouse look, HUD)
   --control            Respawn and send live syncMe movement packets
   --move               Hold forward (W) while alive (implies --control)
   --yaw <radians>      View yaw for control packets (default: 0)
@@ -81,6 +85,7 @@ struct Args {
     class_idx: u8,
     seconds: Option<u64>,
     play: bool,
+    play3d: bool,
     hide_badge: bool,
     dump_state: Option<PathBuf>,
     list_regions: bool,
@@ -109,6 +114,7 @@ impl Default for Args {
             class_idx: 0,
             seconds: None,
             play: false,
+            play3d: false,
             hide_badge: false,
             dump_state: None,
             list_regions: false,
@@ -182,6 +188,10 @@ fn parse_args() -> Result<Args> {
                 parsed.play = true;
                 parsed.control = true;
             }
+            "--play3d" => {
+                parsed.play3d = true;
+                parsed.control = true;
+            }
             "--control" => parsed.control = true,
             "--move" => {
                 parsed.control = true;
@@ -231,6 +241,12 @@ fn parse_args() -> Result<Args> {
     }
     if parsed.play && parsed.script.is_some() {
         bail!("--play and --script cannot be used together");
+    }
+    if parsed.play && parsed.play3d {
+        bail!("--play and --play3d cannot be used together");
+    }
+    if parsed.play3d && parsed.script.is_some() {
+        bail!("--play3d and --script cannot be used together");
     }
     if parsed.map.is_some() && parsed.play_type != 1 {
         bail!("--map requires --play-type 1 (create private)");
@@ -323,15 +339,68 @@ async fn run(args: Args) -> Result<()> {
     );
 
     let player_name = args.name.unwrap_or_else(|| default_name(&session));
-    let duration = if args.play {
+    let duration = if args.play || args.play3d {
         args.seconds.map(Duration::from_secs)
     } else {
         Some(Duration::from_secs(args.seconds.unwrap_or(20)))
     };
     let keepalive = args
         .keepalive_seconds
-        .or(if args.play { Some(5) } else { None })
+        .or(if args.play || args.play3d { Some(5) } else { None })
         .map(Duration::from_secs);
+    if args.play3d {
+        let live = live::SharedLive::new();
+        let opts = game::GameRunOptions {
+            player_name,
+            class_idx: args.class_idx,
+            hide_badge: args.hide_badge,
+            duration,
+            play: false,
+            control: true,
+            move_forward: false,
+            yaw: args.yaw,
+            pitch: args.pitch,
+            dump_state: args.dump_state,
+            script: None,
+            keepalive,
+            live: Some(live.clone()),
+            map_cache_dir: PathBuf::from("analysis/maps"),
+        };
+        let live_task = live.clone();
+        let found_task = found.clone();
+        let session_task = session.clone();
+        let mut handle = tokio::spawn(async move {
+            let result = game::run_game(&found_task, &session_task, opts).await;
+            if let Err(err) = &result {
+                let mut view = live_task.lock();
+                view.error = Some(format!("{err:#}"));
+                view.status = "CONNECTION FAILED".to_string();
+                view.finished = true;
+                view.sequence += 1;
+            }
+            result
+        });
+        let view_result = liveview::run_live_viewer(live.clone());
+        live.lock().quit = true;
+        view_result?;
+        let stats_result = tokio::select! {
+            res = &mut handle => match res {
+                Ok(result) => result,
+                Err(join) => bail!("game task failed: {join}"),
+            },
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                handle.abort();
+                println!("[main] network task did not stop in time; aborted");
+                return Ok(());
+            }
+        };
+        let stats = stats_result?;
+        println!(
+            "[main] finished: decoded {} packets from {} frames ({} decode errors)",
+            stats.packets_decoded, stats.frames_received, stats.decode_errors
+        );
+        return Ok(());
+    }
     let opts = game::GameRunOptions {
         player_name,
         class_idx: args.class_idx,
@@ -345,6 +414,8 @@ async fn run(args: Args) -> Result<()> {
         dump_state: args.dump_state,
         script: args.script,
         keepalive,
+        live: None,
+        map_cache_dir: PathBuf::from("analysis/maps"),
     };
     let stats = game::run_game(&found, &session, opts).await?;
     println!(

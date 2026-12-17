@@ -1,0 +1,1456 @@
+//! Live 3D game window: winit window + wgpu map scene + HUD overlay.
+//!
+//! The async network task owns the live `World`; this module reads snapshots
+//! from `live::SharedLive`, writes mouse/keyboard input back, and draws the
+//! map, player eggs, items, shots, and a 2D pixel-font HUD.
+
+use crate::control::{
+    KEY_BACK, KEY_FORWARD, KEY_JUMP, KEY_LEFT, KEY_RIGHT, KEY_SCOPE,
+};
+use crate::input::ImmediateAction;
+use crate::live::{LiveStats, SharedLive};
+use crate::mapdata::MeshVertex;
+use crate::protocol::Vec3 as NetVec3;
+use crate::render::{self, Camera, OverlayVertex, RenderCore, SceneData};
+use crate::world::{game_mode_name, Player, World};
+use anyhow::{Context, Result};
+use glam::{Mat4, Quat, Vec3, Vec4};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+const MOUSE_SENSITIVITY: f32 = 0.0023;
+const EYE_HEIGHT: f32 = 0.55;
+
+#[derive(Debug, Clone)]
+struct Snapshot {
+    world: World,
+    joined: bool,
+    alive: bool,
+    predicted: Vec3,
+    predicted_ready: bool,
+    stats: LiveStats,
+    status: String,
+    finished: bool,
+    error: Option<String>,
+    map_error: Option<String>,
+    my_id: Option<u8>,
+}
+
+impl Snapshot {
+    fn take(live: &SharedLive) -> Self {
+        let view = live.lock();
+        Self {
+            world: view.world.clone(),
+            joined: view.joined,
+            alive: view.alive,
+            predicted: Vec3::new(view.predicted.x, view.predicted.y, view.predicted.z),
+            predicted_ready: view.predicted_ready,
+            stats: view.stats.clone(),
+            status: view.status.clone(),
+            finished: view.finished,
+            error: view.error.clone(),
+            map_error: view.map_error.clone(),
+            my_id: view.my_player_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct TemplateMesh {
+    vertices: Vec<MeshVertex>,
+    indices: Vec<u32>,
+}
+
+impl TemplateMesh {
+    fn sphere(rings: usize, sectors: usize) -> Self {
+        let mut vertices = Vec::new();
+        for ring in 0..=rings {
+            let theta = ring as f32 / rings as f32 * std::f32::consts::PI;
+            let y = theta.cos();
+            let radius = theta.sin();
+            for sector in 0..=sectors {
+                let phi = sector as f32 / sectors as f32 * std::f32::consts::TAU;
+                let x = radius * phi.cos();
+                let z = radius * phi.sin();
+                vertices.push(MeshVertex {
+                    pos: [x, y, z],
+                    normal: [x, y, z],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                });
+            }
+        }
+        let mut indices = Vec::new();
+        let stride = sectors + 1;
+        for ring in 0..rings {
+            for sector in 0..sectors {
+                let a = (ring * stride + sector) as u32;
+                let b = a + stride as u32;
+                indices.extend_from_slice(&[a, a + 1, b, a + 1, b + 1, b]);
+            }
+        }
+        Self { vertices, indices }
+    }
+
+    fn cube() -> Self {
+        let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+            ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+            ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
+            ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ];
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for (normal, t1, t2) in faces {
+            let n = Vec3::from_array(normal);
+            let a = Vec3::from_array(t1);
+            let b = Vec3::from_array(t2);
+            let base = vertices.len() as u32;
+            for (sa, sb) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let p = (n + a * sa + b * sb) * 0.5;
+                vertices.push(MeshVertex {
+                    pos: p.to_array(),
+                    normal: normal,
+                    color: [1.0, 1.0, 1.0, 1.0],
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Self { vertices, indices }
+    }
+}
+
+fn append_template(
+    out_vertices: &mut Vec<MeshVertex>,
+    out_indices: &mut Vec<u32>,
+    template: &TemplateMesh,
+    xform: Mat4,
+    color: [f32; 4],
+) {
+    let base = out_vertices.len() as u32;
+    for vertex in &template.vertices {
+        let pos = xform.transform_point3(Vec3::from_array(vertex.pos));
+        let normal = xform
+            .transform_vector3(Vec3::from_array(vertex.normal))
+            .normalize_or(Vec3::Y);
+        out_vertices.push(MeshVertex {
+            pos: pos.to_array(),
+            normal: normal.to_array(),
+            color: [
+                color[0] * vertex.color[0],
+                color[1] * vertex.color[1],
+                color[2] * vertex.color[2],
+                color[3],
+            ],
+        });
+    }
+    out_indices.extend(template.indices.iter().map(|i| base + *i));
+}
+
+fn net_vec(v: NetVec3) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+fn team_color(team: u8, id: u8) -> [f32; 4] {
+    match team {
+        1 => [0.08, 0.38, 1.0, 1.0],
+        2 => [1.0, 0.10, 0.07, 1.0],
+        _ => {
+            let hue = (id as f32 * 0.37).fract();
+            let (r, g, b) = hsv_to_rgb(hue, 0.75, 1.0);
+            [r, g, b, 1.0]
+        }
+    }
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
+    let i = (h * 6.0).floor();
+    let f = h * 6.0 - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    match i as i32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    }
+}
+
+fn item_color(kind: u8) -> [f32; 4] {
+    match kind % 6 {
+        0 => [1.0, 0.82, 0.18, 1.0],
+        1 => [1.0, 0.45, 0.10, 1.0],
+        2 => [0.20, 0.85, 1.0, 1.0],
+        3 => [0.35, 1.0, 0.40, 1.0],
+        4 => [0.95, 0.35, 1.0, 1.0],
+        _ => [0.95, 0.95, 0.95, 1.0],
+    }
+}
+
+fn append_beam(
+    vertices: &mut Vec<MeshVertex>,
+    indices: &mut Vec<u32>,
+    cube: &TemplateMesh,
+    start: Vec3,
+    end: Vec3,
+    half_width: f32,
+    color: [f32; 4],
+) {
+    let delta = end - start;
+    let len = delta.length();
+    if len < 1e-4 {
+        return;
+    }
+    let dir = delta / len;
+    let right = dir.cross(Vec3::Y).normalize_or(Vec3::X);
+    let up = right.cross(dir).normalize_or(Vec3::Y);
+    let mid = (start + end) * 0.5;
+    let xform = Mat4::from_cols(
+        Vec4::new(right.x, right.y, right.z, 0.0) * (half_width * 2.0),
+        Vec4::new(up.x, up.y, up.z, 0.0) * (half_width * 2.0),
+        Vec4::new(dir.x, dir.y, dir.z, 0.0) * len,
+        Vec4::new(mid.x, mid.y, mid.z, 1.0),
+    );
+    append_template(vertices, indices, cube, xform, color);
+}
+
+// ---- 2D HUD overlay -------------------------------------------------------
+
+struct OverlayBuilder {
+    width: f32,
+    height: f32,
+    vertices: Vec<OverlayVertex>,
+}
+
+impl OverlayBuilder {
+    fn new(width: f32, height: f32) -> Self {
+        Self {
+            width,
+            height,
+            vertices: Vec::with_capacity(16_384),
+        }
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [f32; 4]) {
+        let x0 = x / self.width * 2.0 - 1.0;
+        let x1 = (x + w) / self.width * 2.0 - 1.0;
+        let y0 = 1.0 - y / self.height * 2.0;
+        let y1 = 1.0 - (y + h) / self.height * 2.0;
+        let quad = [
+            OverlayVertex { pos: [x0, y0], color },
+            OverlayVertex { pos: [x0, y1], color },
+            OverlayVertex { pos: [x1, y0], color },
+            OverlayVertex { pos: [x1, y0], color },
+            OverlayVertex { pos: [x0, y1], color },
+            OverlayVertex { pos: [x1, y1], color },
+        ];
+        self.vertices.extend_from_slice(&quad);
+    }
+
+    fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, t: f32, color: [f32; 4]) {
+        self.rect(x, y, w, t, color);
+        self.rect(x, y + h - t, w, t, color);
+        self.rect(x, y + t, t, h - 2.0 * t, color);
+        self.rect(x + w - t, y + t, t, h - 2.0 * t, color);
+    }
+
+    fn text_width(text: &str, scale: f32) -> f32 {
+        text.chars().count() as f32 * 6.0 * scale
+    }
+
+    fn text(&mut self, text: &str, x: f32, y: f32, scale: f32, color: [f32; 4]) {
+        let shadow = [0.0, 0.0, 0.0, 0.72 * color[3].max(0.35)];
+        self.text_raw(text, x + scale.max(1.0), y + scale.max(1.0), scale, shadow);
+        self.text_raw(text, x, y, scale, color);
+    }
+
+    fn text_raw(&mut self, text: &str, mut x: f32, y: f32, scale: f32, color: [f32; 4]) {
+        if self.vertices.len() + text.chars().count() * 7 * 5 * 6 > 250_000 {
+            return;
+        }
+        for ch in text.chars() {
+            let upper = ch.to_ascii_uppercase();
+            let glyph = glyph(upper);
+            for (row, bits) in glyph.iter().enumerate() {
+                if *bits == 0 {
+                    continue;
+                }
+                for col in 0..5 {
+                    if bits & (1 << (4 - col)) != 0 {
+                        self.rect(
+                            x + col as f32 * scale,
+                            y + row as f32 * scale,
+                            scale + 0.25,
+                            scale + 0.25,
+                            color,
+                        );
+                    }
+                }
+            }
+            x += 6.0 * scale;
+            if upper == ' ' {
+                x -= 1.0 * scale;
+            }
+        }
+    }
+
+    fn text_centered(&mut self, text: &str, cx: f32, y: f32, scale: f32, color: [f32; 4]) {
+        let width = Self::text_width(text, scale);
+        self.text(text, cx - width * 0.5, y, scale, color);
+    }
+
+    fn text_right(&mut self, text: &str, right: f32, y: f32, scale: f32, color: [f32; 4]) {
+        let width = Self::text_width(text, scale);
+        self.text(text, right - width, y, scale, color);
+    }
+}
+
+/// 5x7 uppercase pixel font (bit 4 is the leftmost column).
+fn glyph(c: char) -> [u8; 7] {
+    match c {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '.' => [0, 0, 0, 0, 0, 0, 0b00100],
+        ',' => [0, 0, 0, 0, 0, 0b00100, 0b01000],
+        ':' => [0, 0, 0b00100, 0, 0, 0b00100, 0],
+        ';' => [0, 0, 0b00100, 0, 0, 0b00100, 0b01000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+        '-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '\'' => [0b00100, 0b00100, 0, 0, 0, 0, 0],
+        '"' => [0b01010, 0b01010, 0, 0, 0, 0, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
+        '=' => [0, 0b11111, 0, 0b11111, 0, 0, 0],
+        '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        '<' => [0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001],
+        '*' => [0, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0],
+        '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
+        '%' => [0b11001, 0b11010, 0b00100, 0b00100, 0b01000, 0b10011, 0b00011],
+        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        _ => [0; 7],
+    }
+}
+
+// ---- Live window ----------------------------------------------------------
+
+struct LiveWindow {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    core: RenderCore,
+    live: SharedLive,
+    keys: HashSet<KeyCode>,
+    captured: bool,
+    mouse_fire: bool,
+    yaw: f32,
+    pitch: f32,
+    view_initialized: bool,
+    sphere: TemplateMesh,
+    cube: TemplateMesh,
+    loaded_map_dir: Option<PathBuf>,
+    failed_map_dir: Option<PathBuf>,
+    map_load_error: Option<String>,
+    scene_loaded: bool,
+    scene_name: String,
+    scene_spawn: Camera,
+    map_center: Vec3,
+    map_spawns: Vec<(Vec3, f32)>,
+    cam_pos: Vec3,
+    cam_initialized: bool,
+    was_alive: bool,
+    chat_active: bool,
+    chat_text: String,
+    last_frame: Instant,
+    time: f32,
+    fps: f32,
+    windowed_title: String,
+}
+
+impl LiveWindow {
+    fn new(event_loop: &ActiveEventLoop, live: SharedLive) -> Result<Self> {
+        let window = Arc::new(
+            event_loop
+                .create_window(
+                    Window::default_attributes()
+                        .with_title("Shell Shockers Rust - Connecting...")
+                        .with_inner_size(LogicalSize::new(1280.0, 720.0)),
+                )
+                .context("failed to create window")?,
+        );
+        let instance = render::make_instance();
+        let surface = instance
+            .create_surface(window.clone())
+            .context("failed to create window surface")?;
+        let (adapter, device, queue) = render::request_device(&instance, Some(&surface))?;
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let size = window.inner_size();
+        let width = size.width.max(1);
+        let height = size.height.max(1);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+        let placeholder = SceneData::placeholder();
+        let spawn = placeholder.camera_start;
+        let core = RenderCore::new(device, queue, format, &placeholder, (width, height));
+        Ok(Self {
+            window,
+            surface,
+            config,
+            core,
+            live,
+            keys: HashSet::new(),
+            captured: false,
+            mouse_fire: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            view_initialized: false,
+            sphere: TemplateMesh::sphere(10, 14),
+            cube: TemplateMesh::cube(),
+            loaded_map_dir: None,
+            failed_map_dir: None,
+            map_load_error: None,
+            scene_loaded: false,
+            scene_name: String::new(),
+            scene_spawn: spawn,
+            map_center: Vec3::ZERO,
+            map_spawns: Vec::new(),
+            cam_pos: spawn.pos - Vec3::new(0.0, EYE_HEIGHT, 0.0),
+            cam_initialized: false,
+            was_alive: false,
+            chat_active: false,
+            chat_text: String::new(),
+            last_frame: Instant::now(),
+            time: 0.0,
+            fps: 60.0,
+            windowed_title: String::new(),
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(self.core.device(), &self.config);
+        self.core.resize_depth((width, height));
+    }
+
+    fn capture_cursor(&mut self) {
+        let grabbed = self
+            .window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+        if grabbed.is_err() {
+            eprintln!("[live] could not grab the cursor; mouse look may not work");
+        }
+        self.window.set_cursor_visible(false);
+        self.captured = true;
+        println!("[live] mouse captured");
+    }
+
+    fn release_cursor(&mut self) {
+        let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+        self.window.set_cursor_visible(true);
+        self.captured = false;
+        self.mouse_fire = false;
+        self.keys.clear();
+    }
+
+    fn queue_action(&self, action: ImmediateAction) {
+        println!("[live] queued action: {action:?}");
+        self.live.lock().input.queue(action);
+    }
+
+    fn toggle_swap(&self) {
+        let mut view = self.live.lock();
+        let next = view
+            .world
+            .local()
+            .map(|p| if p.active_slot == 0 { 1 } else { 0 })
+            .unwrap_or(1);
+        view.input.queue(ImmediateAction::SwapWeapon(next));
+    }
+
+    fn try_respawn(&self) {
+        self.live.lock().input.queue(ImmediateAction::Respawn);
+    }
+
+    fn submit_chat(&mut self) {
+        let text = self.chat_text.trim().to_string();
+        self.chat_text.clear();
+        self.chat_active = false;
+        if !text.is_empty() {
+            self.queue_action(ImmediateAction::Chat(text));
+        }
+    }
+
+    fn sync_input(&self) {
+        let (joined, alive) = {
+            let view = self.live.lock();
+            (view.joined, view.alive)
+        };
+        let active = self.captured && !self.chat_active && joined && alive;
+        let mut keys = 0u8;
+        if active {
+            if self.keys.contains(&KeyCode::KeyW) {
+                keys |= KEY_FORWARD;
+            }
+            if self.keys.contains(&KeyCode::KeyS) {
+                keys |= KEY_BACK;
+            }
+            if self.keys.contains(&KeyCode::KeyA) {
+                keys |= KEY_LEFT;
+            }
+            if self.keys.contains(&KeyCode::KeyD) {
+                keys |= KEY_RIGHT;
+            }
+            if self.keys.contains(&KeyCode::Space) {
+                keys |= KEY_JUMP;
+            }
+            if self.keys.contains(&KeyCode::KeyV) {
+                keys |= KEY_SCOPE;
+            }
+        }
+        let fire = active && (self.mouse_fire || self.keys.contains(&KeyCode::KeyJ));
+        let mut view = self.live.lock();
+        view.input.set_held(keys, fire);
+        view.input.set_view(self.yaw as f64, self.pitch as f64);
+    }
+
+    fn update(&mut self, dt: f32) {
+        self.time += dt;
+        self.sync_input();
+        if dt > 0.0 {
+            let instant_fps = 1.0 / dt;
+            self.fps = self.fps * 0.9 + instant_fps * 0.1;
+        }
+    }
+
+    fn ensure_scene(&mut self) {
+        let (map_dir, map_error) = {
+            let view = self.live.lock();
+            (view.map_dir.clone(), view.map_error.clone())
+        };
+        if self.scene_loaded || map_error.is_some() {
+            return;
+        }
+        let Some(dir) = map_dir else {
+            return;
+        };
+        if self.failed_map_dir.as_ref() == Some(&dir) {
+            return;
+        }
+        match SceneData::load(&dir) {
+            Ok(scene) => {
+                println!("[live] loaded {}", scene.summary());
+                self.scene_name = scene.name.clone();
+                self.scene_spawn = scene.camera_start;
+                self.map_center = scene.center;
+                self.map_spawns = scene.spawns.clone();
+                self.core.set_scene(&scene);
+                self.loaded_map_dir = Some(dir);
+                self.scene_loaded = true;
+                self.map_load_error = None;
+                let title = format!("Shell Shockers Rust - {}", scene.name);
+                if title != self.windowed_title {
+                    self.window.set_title(&title);
+                    self.windowed_title = title;
+                }
+                let mut view = self.live.lock();
+                if view.status == "Loading map..." {
+                    view.status = "Playing".to_string();
+                }
+            }
+            Err(err) => {
+                self.map_load_error = Some(format!("{err:#}"));
+                self.failed_map_dir = Some(dir);
+            }
+        }
+    }
+
+    fn build_dynamic(
+        &self,
+        snap: &Snapshot,
+        vertices: &mut Vec<MeshVertex>,
+        indices: &mut Vec<u32>,
+    ) {
+        for (id, player) in &snap.world.players {
+            if Some(*id) == snap.my_id || !player.alive || !player.playing {
+                continue;
+            }
+            let center = net_vec(player.pos) + Vec3::new(0.0, 0.05, 0.0);
+            let scale_factor = (player.scale as f32 / 100.0).clamp(0.5, 2.0);
+            let body_scale = Vec3::new(0.42, 0.58, 0.42) * scale_factor;
+            append_template(
+                vertices,
+                indices,
+                &self.sphere,
+                Mat4::from_scale_rotation_translation(body_scale, Quat::IDENTITY, center),
+                team_color(player.team, player.id),
+            );
+            let forward = Vec3::new(-player.yaw.sin(), 0.0, -player.yaw.cos());
+            let beak_xform = Mat4::from_translation(center + forward * 0.38 + Vec3::new(0.0, -0.06, 0.0))
+                * Mat4::from_rotation_y(player.yaw)
+                * Mat4::from_scale(Vec3::new(0.14, 0.10, 0.24));
+            append_template(
+                vertices,
+                indices,
+                &self.cube,
+                beak_xform,
+                [1.0, 0.42, 0.04, 1.0],
+            );
+            // Simple gun barrel along the view direction.
+            let gun_xform = Mat4::from_translation(center + forward * 0.5 + Vec3::new(0.0, 0.04, 0.0))
+                * Mat4::from_rotation_y(player.yaw)
+                * Mat4::from_scale(Vec3::new(0.09, 0.10, 0.55));
+            append_template(
+                vertices,
+                indices,
+                &self.cube,
+                gun_xform,
+                [0.12, 0.13, 0.16, 1.0],
+            );
+        }
+
+        for (id, item) in &snap.world.items {
+            let base = net_vec(item.pos);
+            let bob = (self.time * 2.2 + (*id as f32) * 0.7).sin() * 0.05;
+            let xform = Mat4::from_translation(base + Vec3::new(0.0, 0.25 + bob, 0.0))
+                * Mat4::from_rotation_y(self.time * 1.6 + (*id as f32) * 0.9)
+                * Mat4::from_rotation_x(0.6)
+                * Mat4::from_scale(Vec3::splat(0.24));
+            append_template(
+                vertices,
+                indices,
+                &self.cube,
+                xform,
+                item_color(item.kind),
+            );
+        }
+
+        for shot in &snap.world.shots {
+            let age = shot.born.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+            if age > 0.12 {
+                continue;
+            }
+            let origin = net_vec(shot.origin);
+            let dir = net_vec(shot.dir).normalize_or(Vec3::NEG_Z);
+            append_beam(
+                vertices,
+                indices,
+                &self.cube,
+                origin + dir * 0.4,
+                origin + dir * 30.0,
+                0.015,
+                [1.0, 0.72, 0.20, 1.0],
+            );
+        }
+
+        for explosion in &snap.world.explosions {
+            let age = explosion
+                .born
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(9.0);
+            if age > 0.45 {
+                continue;
+            }
+            let grow = (age / 0.45).clamp(0.0, 1.0);
+            let radius = (0.35 + grow * explosion.radius.max(1.0) * 0.55).min(1.6);
+            let xform = Mat4::from_scale_rotation_translation(
+                Vec3::splat(radius),
+                Quat::IDENTITY,
+                net_vec(explosion.pos),
+            );
+            append_template(
+                vertices,
+                indices,
+                &self.sphere,
+                xform,
+                [1.0, 0.45 + 0.3 * (1.0 - grow), 0.08, 1.0],
+            );
+        }
+
+        if let Some(spatula) = &snap.world.spatula {
+            if spatula.controlled_by == 0 {
+                let pos = net_vec(spatula.pos);
+                if pos.length_squared() > 0.01 {
+                    let bob = (self.time * 2.0).sin() * 0.08;
+                    let xform = Mat4::from_translation(pos + Vec3::new(0.0, 0.3 + bob, 0.0))
+                        * Mat4::from_rotation_y(self.time * 1.5)
+                        * Mat4::from_scale(Vec3::new(0.16, 0.55, 0.16));
+                    append_template(
+                        vertices,
+                        indices,
+                        &self.cube,
+                        xform,
+                        [1.0, 0.82, 0.12, 1.0],
+                    );
+                }
+            }
+        }
+    }
+
+    fn build_hud(
+        &self,
+        overlay: &mut OverlayBuilder,
+        snap: &Snapshot,
+        camera: &Camera,
+        aspect: f32,
+        width: f32,
+        height: f32,
+    ) {
+        let u = (width / 1280.0).min(height / 720.0).max(0.5);
+        let fs = (2.0 * u).max(1.0);
+        let white = [1.0, 1.0, 1.0, 1.0];
+        let dim = [0.82, 0.86, 0.9, 0.85];
+        let yellow = [1.0, 0.82, 0.16, 1.0];
+        let dark = [0.01, 0.02, 0.04, 0.78];
+        let cx = width * 0.5;
+        let cy = height * 0.5;
+        let local = snap.world.local();
+
+        // Name tags for remote players.
+        if self.scene_loaded {
+            let vp = camera.view_proj(aspect);
+            for (id, player) in &snap.world.players {
+                if Some(*id) == snap.my_id || !player.alive || !player.playing {
+                    continue;
+                }
+                let head = net_vec(player.pos) + Vec3::new(0.0, 0.95, 0.0);
+                let clip = vp * Vec4::new(head.x, head.y, head.z, 1.0);
+                if clip.w <= 0.1 {
+                    continue;
+                }
+                let nx = clip.x / clip.w;
+                let ny = clip.y / clip.w;
+                let nz = clip.z / clip.w;
+                if nz < 0.0 || nx.abs() > 1.15 || ny.abs() > 1.15 {
+                    continue;
+                }
+                let dist = (head - camera.pos).length();
+                if dist > 55.0 {
+                    continue;
+                }
+                let sx = (nx * 0.5 + 0.5) * width;
+                let sy = (1.0 - (ny * 0.5 + 0.5)) * height;
+                let mut color = team_color(player.team, player.id);
+                color[3] = 1.0;
+                overlay.text_centered(
+                    &player.display_name(),
+                    sx,
+                    sy - 7.0 * fs,
+                    fs * 0.85,
+                    color,
+                );
+            }
+        }
+
+        // Crosshair.
+        if snap.joined && snap.alive && self.scene_loaded && !self.chat_active {
+            let gap = 5.0 * u;
+            let len = 8.0 * u;
+            let th = 2.0 * u;
+            let shadow = [0.0, 0.0, 0.0, 0.65];
+            for (dx, dy) in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                let x = if dx < 0.0 {
+                    cx - gap - len
+                } else if dx > 0.0 {
+                    cx + gap
+                } else {
+                    cx - th * 0.5
+                };
+                let y = if dy < 0.0 {
+                    cy - gap - len
+                } else if dy > 0.0 {
+                    cy + gap
+                } else {
+                    cy - th * 0.5
+                };
+                let w = if dx != 0.0 { len } else { th };
+                let h = if dy != 0.0 { len } else { th };
+                overlay.rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, shadow);
+                overlay.rect(x, y, w, h, white);
+            }
+            overlay.rect(cx - 1.5 * u, cy - 1.5 * u, 3.0 * u, 3.0 * u, shadow);
+            overlay.rect(cx - 1.0 * u, cy - 1.0 * u, 2.0 * u, 2.0 * u, white);
+        }
+
+        // Top bar: map/mode, team scores, ping/FPS.
+        if snap.joined {
+            let mode = snap
+                .world
+                .game_mode()
+                .map(game_mode_name)
+                .unwrap_or("GAME")
+                .to_ascii_uppercase();
+            let map_name = if self.scene_name.is_empty() {
+                "LOADING MAP".to_string()
+            } else {
+                self.scene_name.to_ascii_uppercase()
+            };
+            overlay.text(&format!("{mode}  |  {map_name}"), 20.0 * u, 16.0 * u, fs, white);
+            let score = format!(
+                "BLUE {}    RED {}",
+                snap.world.team1, snap.world.team2
+            );
+            let score_w = OverlayBuilder::text_width(&score, fs * 1.35);
+            overlay.text_centered(&score, cx, 12.0 * u, fs * 1.35, yellow);
+            // Team-colored halves of the score.
+            let left = cx - score_w * 0.5;
+            overlay.rect(left, 12.0 * u + 7.0 * fs * 1.35 + 5.0 * u, score_w * 0.5 - 6.0 * u, 3.0 * u, team_color(1, 0));
+            overlay.rect(left + score_w * 0.5 + 6.0 * u, 12.0 * u + 7.0 * fs * 1.35 + 5.0 * u, score_w * 0.5 - 6.0 * u, 3.0 * u, team_color(2, 0));
+            let ping = snap
+                .stats
+                .last_rtt_ms
+                .map(|ms| format!("{ms} MS"))
+                .unwrap_or_else(|| "-- MS".to_string());
+            overlay.text_right(
+                &format!("PING {ping}   FPS {:.0}", self.fps),
+                width - 20.0 * u,
+                16.0 * u,
+                fs,
+                dim,
+            );
+        }
+
+        // Kill/event feed on the right.
+        let feed: Vec<_> = snap.world.feed.iter().rev().take(6).collect();
+        for (index, entry) in feed.iter().enumerate() {
+            let color = match entry.kind.as_str() {
+                "die" | "explode" => [1.0, 0.38, 0.32, 0.95],
+                "respawn" => [0.45, 1.0, 0.55, 0.95],
+                "item" | "collect" => [1.0, 0.82, 0.3, 0.95],
+                _ => [0.9, 0.92, 0.96, 0.9],
+            };
+            let text: String = entry.text.chars().take(52).collect();
+            overlay.text_right(
+                &text.to_ascii_uppercase(),
+                width - 20.0 * u,
+                120.0 * u + index as f32 * 16.0 * u,
+                fs * 0.85,
+                color,
+            );
+        }
+
+        // Bottom HUD: health bar, ammo, weapon.
+        if let Some(player) = local {
+            let bar_w = 230.0 * u;
+            let bar_h = 22.0 * u;
+            let bar_x = 24.0 * u;
+            let bar_y = height - 60.0 * u;
+            overlay.rect(bar_x - 3.0 * u, bar_y - 3.0 * u, bar_w + 6.0 * u, bar_h + 6.0 * u, dark);
+            overlay.rect(bar_x, bar_y, bar_w, bar_h, [0.08, 0.10, 0.13, 0.92]);
+            let hp = (player.hp as f32 / 100.0).clamp(0.0, 1.0);
+            let hp_color = if player.hp < 30 {
+                [1.0, 0.20, 0.16, 1.0]
+            } else {
+                [0.20, 0.88, 0.35, 1.0]
+            };
+            overlay.rect(bar_x + 2.0 * u, bar_y + 2.0 * u, (bar_w - 4.0 * u) * hp, bar_h - 4.0 * u, hp_color);
+            overlay.text(
+                &format!("HP {}  SHIELD {}", player.hp, player.shield),
+                bar_x + 8.0 * u,
+                bar_y + 5.0 * u,
+                fs,
+                white,
+            );
+
+            let ammo = player.active_ammo();
+            let ammo_text = format!("{} / {}", ammo.rounds, ammo.store);
+            overlay.text_right(&ammo_text, width - 24.0 * u, height - 74.0 * u, fs * 1.9, yellow);
+            let weapon_line = format!(
+                "{}  |  GRENADES {}  |  SLOT {}",
+                player.active_weapon_name().to_ascii_uppercase(),
+                player.grenades,
+                player.active_slot + 1
+            );
+            overlay.text_right(&weapon_line, width - 24.0 * u, height - 38.0 * u, fs * 0.9, dim);
+
+            if self.captured && !self.chat_active {
+                overlay.text_centered(
+                    "WASD MOVE  SPACE JUMP  LMB/J FIRE  R RELOAD  E SWAP  Q GRENADE  F MELEE  TAB SCORES  ENTER CHAT  ESC MENU",
+                    cx,
+                    height - 20.0 * u,
+                    fs * 0.72,
+                    [0.86, 0.90, 0.94, 0.65],
+                );
+            }
+        }
+
+        // Scoreboard on Tab.
+        if self.keys.contains(&KeyCode::Tab) && snap.joined && !self.chat_active {
+            let mut rows: Vec<&Player> = snap.world.players.values().collect();
+            rows.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| b.kills.cmp(&a.kills))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            let panel_w = 620.0 * u;
+            let row_h = 20.0 * u;
+            let panel_h = (rows.len().min(16) as f32 + 2.4) * row_h + 24.0 * u;
+            let px = cx - panel_w * 0.5;
+            let py = 110.0 * u;
+            overlay.rect(px, py, panel_w, panel_h, [0.01, 0.02, 0.04, 0.86]);
+            overlay.outline(px, py, panel_w, panel_h, 2.0 * u, [0.25, 0.65, 0.85, 0.8]);
+            overlay.text(&format!("SCOREBOARD - {}", snap.world.players.len()), px + 14.0 * u, py + 10.0 * u, fs * 1.1, yellow);
+            overlay.text_right("KILLS  DEATHS  SCORE", px + panel_w - 14.0 * u, py + 12.0 * u, fs * 0.85, dim);
+            for (index, player) in rows.iter().take(16).enumerate() {
+                let y = py + 38.0 * u + index as f32 * row_h;
+                let is_me = Some(player.id) == snap.my_id;
+                if is_me {
+                    overlay.rect(px + 6.0 * u, y - 2.0 * u, panel_w - 12.0 * u, row_h, [0.9, 0.75, 0.15, 0.18]);
+                }
+                let color = if player.alive { white } else { [0.7, 0.72, 0.75, 0.85] };
+                let name: String = player.display_name().chars().take(20).collect();
+                let yaw_color = team_color(player.team, player.id);
+                overlay.rect(px + 14.0 * u, y + 3.0 * u, 6.0 * u, 10.0 * u, [yaw_color[0], yaw_color[1], yaw_color[2], 1.0]);
+                overlay.text(&name.to_ascii_uppercase(), px + 28.0 * u, y, fs * 0.9, color);
+                overlay.text_right(
+                    &format!("{:>5}  {:>6}  {:>5}", player.kills, player.deaths, player.score),
+                    px + panel_w - 14.0 * u,
+                    y,
+                    fs * 0.9,
+                    color,
+                );
+            }
+        }
+
+        // Chat input box.
+        if self.chat_active {
+            let box_w = 560.0 * u;
+            let box_h = 34.0 * u;
+            let bx = cx - box_w * 0.5;
+            let by = height - 108.0 * u;
+            overlay.rect(bx, by, box_w, box_h, dark);
+            overlay.outline(bx, by, box_w, box_h, 2.0 * u, [0.3, 0.7, 0.9, 0.9]);
+            let text = format!("SAY: {}_", self.chat_text);
+            overlay.text(&text, bx + 10.0 * u, by + 9.0 * u, fs, white);
+        }
+
+        // Death / disconnect / loading / click-to-play panels.
+        if !snap.joined && !snap.finished {
+            overlay.text_centered(
+                &snap.status.to_ascii_uppercase(),
+                cx,
+                cy - 20.0 * u,
+                fs * 2.0,
+                white,
+            );
+            overlay.text_centered(
+                "ESC OR CLOSE WINDOW TO QUIT",
+                cx,
+                cy + 26.0 * u,
+                fs,
+                dim,
+            );
+        } else if let Some(err) = snap
+            .map_error
+            .as_ref()
+            .or(self.map_load_error.as_ref())
+            .filter(|_| !self.scene_loaded)
+        {
+            overlay.rect(cx - 420.0 * u, cy - 90.0 * u, 840.0 * u, 180.0 * u, dark);
+            overlay.text_centered("MAP LOAD FAILED", cx, cy - 55.0 * u, fs * 1.8, [1.0, 0.35, 0.28, 1.0]);
+            for (i, line) in wrap_text(&format!("{err:#}"), 74).into_iter().take(4).enumerate() {
+                overlay.text_centered(&line, cx, cy - 18.0 * u + i as f32 * 18.0 * u, fs * 0.9, white);
+            }
+        } else if snap.joined && !self.scene_loaded && !snap.finished {
+            overlay.text_centered("LOADING MAP...", cx, cy - 20.0 * u, fs * 2.0, white);
+            if let Some(idx) = snap.world.map_idx() {
+                overlay.text_centered(
+                    &format!("MAP {}", idx + 1),
+                    cx,
+                    cy + 26.0 * u,
+                    fs,
+                    dim,
+                );
+            }
+        } else if snap.finished {
+            overlay.rect(cx - 360.0 * u, cy - 100.0 * u, 720.0 * u, 200.0 * u, dark);
+            overlay.text_centered("DISCONNECTED", cx, cy - 62.0 * u, fs * 2.2, [1.0, 0.4, 0.32, 1.0]);
+            let reason = snap
+                .error
+                .clone()
+                .unwrap_or_else(|| snap.status.clone());
+            for (i, line) in wrap_text(&reason.to_ascii_uppercase(), 64).into_iter().take(3).enumerate() {
+                overlay.text_centered(&line, cx, cy - 10.0 * u + i as f32 * 18.0 * u, fs * 0.9, white);
+            }
+            overlay.text_centered("CLOSE WINDOW OR PRESS ESC", cx, cy + 62.0 * u, fs, dim);
+        } else if !self.captured && !self.chat_active && !snap.finished {
+            let panel_w = 660.0 * u;
+            let panel_h = 150.0 * u;
+            overlay.rect(cx - panel_w * 0.5, cy - panel_h * 0.5, panel_w, panel_h, dark);
+            overlay.outline(
+                cx - panel_w * 0.5,
+                cy - panel_h * 0.5,
+                panel_w,
+                panel_h,
+                2.0 * u,
+                [0.25, 0.65, 0.85, 0.8],
+            );
+            overlay.text_centered("CLICK TO PLAY", cx, cy - 52.0 * u, fs * 2.1, white);
+            overlay.text_centered(
+                "WASD MOVE  SPACE JUMP  LEFT CLICK FIRE  V SCOPE",
+                cx,
+                cy - 6.0 * u,
+                fs * 0.9,
+                dim,
+            );
+            overlay.text_centered(
+                "R RELOAD  E SWAP  Q GRENADE  F MELEE  TAB SCORES  ENTER CHAT  ESC RELEASE",
+                cx,
+                cy + 18.0 * u,
+                fs * 0.9,
+                dim,
+            );
+            if snap.joined && !snap.alive && self.scene_loaded {
+                overlay.text_centered(
+                    "YOU ARE DEAD - CLICK TO CAPTURE, THEN SPACE OR CLICK TO RESPAWN",
+                    cx,
+                    cy + 48.0 * u,
+                    fs * 0.85,
+                    [1.0, 0.45, 0.35, 1.0],
+                );
+            }
+        } else if snap.joined && !snap.alive && self.scene_loaded && !snap.finished {
+            overlay.text_centered("YOU DIED", cx, cy - 46.0 * u, fs * 2.6, [1.0, 0.25, 0.2, 1.0]);
+            overlay.text_centered(
+                "PRESS SPACE OR CLICK TO RESPAWN",
+                cx,
+                cy + 6.0 * u,
+                fs * 1.2,
+                white,
+            );
+        }
+    }
+
+    fn draw(&mut self) {
+        self.ensure_scene();
+        let snap = Snapshot::take(&self.live);
+        if !self.view_initialized
+            && self.scene_loaded
+            && snap.joined
+            && snap.alive
+            && snap.predicted_ready
+        {
+            let p = snap.predicted;
+            let spawn_yaw = self
+                .map_spawns
+                .iter()
+                .filter(|(pos, _)| pos.distance(p) < 0.8)
+                .map(|(_, yaw)| *yaw)
+                .next();
+            if let Some(yaw) = spawn_yaw {
+                self.yaw = yaw;
+            } else {
+                let dx = self.map_center.x - p.x;
+                let dz = self.map_center.z - p.z;
+                if dx * dx + dz * dz > 0.01 {
+                    self.yaw = (-dx).atan2(-dz);
+                } else if let Some(local) = snap.world.local() {
+                    self.yaw = local.yaw;
+                }
+            }
+            self.pitch = 0.0;
+            self.view_initialized = true;
+            println!(
+                "[live] view initialized at ({:.2}, {:.2}, {:.2}) yaw={:.2}",
+                p.x, p.y, p.z, self.yaw
+            );
+        }
+        let spawn_eye = self.scene_spawn.pos - Vec3::new(0.0, EYE_HEIGHT, 0.0);
+        let target = if snap.predicted_ready {
+            snap.predicted
+        } else if let Some(local) = snap.world.local().filter(|p| p.playing) {
+            net_vec(local.pos)
+        } else {
+            spawn_eye
+        };
+        if self.scene_loaded && snap.joined {
+            if snap.alive {
+                if !self.was_alive || !self.cam_initialized {
+                    self.cam_pos = target;
+                    self.cam_initialized = true;
+                } else {
+                    let diff = target - self.cam_pos;
+                    if diff.length() > 3.0 {
+                        self.cam_pos = target;
+                    } else {
+                        self.cam_pos += diff * 0.45;
+                    }
+                }
+            } else if !self.cam_initialized {
+                self.cam_pos = spawn_eye;
+                self.cam_initialized = true;
+            }
+        } else if !self.cam_initialized {
+            self.cam_pos = spawn_eye;
+        }
+        self.was_alive = snap.alive;
+
+        let camera = Camera {
+            pos: self.cam_pos + Vec3::new(0.0, EYE_HEIGHT, 0.0),
+            yaw: self.yaw,
+            pitch: self.pitch,
+        };
+        let width = self.config.width.max(1) as f32;
+        let height = self.config.height.max(1) as f32;
+        let aspect = width / height;
+
+        let mut dynamic_vertices = Vec::with_capacity(8192);
+        let mut dynamic_indices = Vec::with_capacity(16_384);
+        self.build_dynamic(&snap, &mut dynamic_vertices, &mut dynamic_indices);
+        let mut overlay = OverlayBuilder::new(width, height);
+        self.build_hud(&mut overlay, &snap, &camera, aspect, width, height);
+
+        let frame = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(self.core.device(), &self.config);
+                return;
+            }
+            Err(wgpu::SurfaceError::Timeout) => return,
+            Err(err) => {
+                eprintln!("[live] surface error: {err:?}");
+                return;
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.core.render_scene(
+            &view,
+            &camera,
+            aspect,
+            &dynamic_vertices,
+            &dynamic_indices,
+            &overlay.vertices,
+        );
+        frame.present();
+    }
+}
+
+fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.len() + word.len() + 1 > max_chars && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+struct LiveApp {
+    live: SharedLive,
+    state: Option<LiveWindow>,
+}
+
+impl ApplicationHandler for LiveApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        match LiveWindow::new(event_loop, self.live.clone()) {
+            Ok(state) => {
+                println!("[live] window open; click to capture mouse, Esc releases, close window to quit");
+                state.window.request_redraw();
+                self.state = Some(state);
+            }
+            Err(err) => {
+                eprintln!("error: {err:#}");
+                let mut view = self.live.lock();
+                view.error = Some(format!("{err:#}"));
+                view.finished = true;
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => state.resize(size.width, size.height),
+            WindowEvent::Focused(false) => {
+                if state.captured {
+                    state.release_cursor();
+                }
+                state.keys.clear();
+                state.mouse_fire = false;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if !state.captured {
+                    if !state.chat_active {
+                        state.capture_cursor();
+                    }
+                } else {
+                    state.mouse_fire = true;
+                    let (joined, alive) = {
+                        let view = state.live.lock();
+                        (view.joined, view.alive)
+                    };
+                    if joined && !alive {
+                        state.try_respawn();
+                    }
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                state.mouse_fire = false;
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return;
+                };
+                if event.state == ElementState::Pressed {
+                    if state.chat_active {
+                        match code {
+                            KeyCode::Enter if !event.repeat => state.submit_chat(),
+                            KeyCode::Escape if !event.repeat => {
+                                state.chat_active = false;
+                                state.chat_text.clear();
+                            }
+                            KeyCode::Backspace if !event.repeat => {
+                                state.chat_text.pop();
+                            }
+                            _ => {
+                                if !event.repeat {
+                                    if let Some(text) = &event.text {
+                                        for ch in text.chars() {
+                                            if (ch.is_ascii_graphic() || ch == ' ')
+                                                && state.chat_text.len() < 80
+                                            {
+                                                state.chat_text.push(ch);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    if code == KeyCode::Escape {
+                        if !event.repeat {
+                            if state.captured {
+                                state.release_cursor();
+                            } else {
+                                event_loop.exit();
+                            }
+                        }
+                        return;
+                    }
+                    if code == KeyCode::Enter && !event.repeat && !state.captured {
+                        // Allow chat from the paused state too.
+                        state.chat_active = true;
+                        state.chat_text.clear();
+                        return;
+                    }
+                    state.keys.insert(code);
+                    if !event.repeat && state.captured {
+                        let (joined, alive, finished) = {
+                            let view = state.live.lock();
+                            (view.joined, view.alive, view.finished)
+                        };
+                        if joined && !finished {
+                            match code {
+                                KeyCode::KeyR => state.queue_action(ImmediateAction::Reload),
+                                KeyCode::KeyE => state.toggle_swap(),
+                                KeyCode::Digit1 => {
+                                    state.queue_action(ImmediateAction::SwapWeapon(0))
+                                }
+                                KeyCode::Digit2 => {
+                                    state.queue_action(ImmediateAction::SwapWeapon(1))
+                                }
+                                KeyCode::KeyQ => {
+                                    state.queue_action(ImmediateAction::ThrowGrenade(1.0))
+                                }
+                                KeyCode::KeyF => state.queue_action(ImmediateAction::Melee),
+                                KeyCode::Space | KeyCode::KeyT if !alive => {
+                                    state.try_respawn();
+                                }
+                                KeyCode::Enter => {
+                                    state.chat_active = true;
+                                    state.chat_text.clear();
+                                    state.keys.clear();
+                                    state.mouse_fire = false;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    state.keys.remove(&code);
+                }
+            }
+            WindowEvent::RedrawRequested => state.draw(),
+            _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if state.captured && !state.chat_active {
+                state.yaw -= delta.0 as f32 * MOUSE_SENSITIVITY;
+                state.pitch =
+                    (state.pitch - delta.1 as f32 * MOUSE_SENSITIVITY).clamp(-1.5, 1.5);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(state) = self.state.as_mut() {
+            let now = Instant::now();
+            let dt = now
+                .duration_since(state.last_frame)
+                .as_secs_f32()
+                .clamp(0.0, 0.1);
+            state.last_frame = now;
+            state.update(dt);
+            state.window.request_redraw();
+        }
+    }
+}
+
+/// Open the live 3D game window. Returns when the user closes it (or presses
+/// Esc while the cursor is not captured).
+pub fn run_live_viewer(live: SharedLive) -> Result<()> {
+    let event_loop = EventLoop::new().context("failed to create event loop")?;
+    let mut app = LiveApp { live, state: None };
+    event_loop.run_app(&mut app).context("event loop failed")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sphere_and_cube_templates_have_valid_indices() {
+        let sphere = TemplateMesh::sphere(6, 8);
+        assert_eq!(sphere.vertices.len(), 7 * 9);
+        assert_eq!(sphere.indices.len(), 6 * 8 * 6);
+        assert!(sphere.indices.iter().all(|i| (*i as usize) < sphere.vertices.len()));
+        let cube = TemplateMesh::cube();
+        assert_eq!(cube.vertices.len(), 24);
+        assert_eq!(cube.indices.len(), 36);
+        assert!(cube.indices.iter().all(|i| (*i as usize) < cube.vertices.len()));
+    }
+
+    #[test]
+    fn overlay_builder_emits_ndc_quads_and_text() {
+        let mut builder = OverlayBuilder::new(1280.0, 720.0);
+        builder.rect(0.0, 0.0, 640.0, 360.0, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(builder.vertices.len(), 6);
+        assert_eq!(builder.vertices[0].pos, [-1.0, 1.0]);
+        assert_eq!(builder.vertices[5].pos, [0.0, 0.0]);
+        let before = builder.vertices.len();
+        builder.text("AB", 100.0, 100.0, 2.0, [1.0, 1.0, 1.0, 1.0]);
+        assert!(builder.vertices.len() > before);
+        assert_eq!(OverlayBuilder::text_width("ABC", 2.0), 36.0);
+        assert_eq!(wrap_text("one two three four", 7), vec!["one two", "three", "four"]);
+    }
+
+    #[test]
+    fn glyphs_exist_for_core_characters() {
+        assert!(glyph('A').iter().any(|row| *row != 0));
+        assert!(glyph('Z').iter().any(|row| *row != 0));
+        assert!(glyph('7').iter().any(|row| *row != 0));
+        assert!(glyph('?').iter().any(|row| *row != 0));
+    }
+}

@@ -1,7 +1,9 @@
 //! Game server connection: binary handshake, ping loop, packet decoding and logging.
 
+use crate::assets;
 use crate::buffer::Writer;
 use crate::control::{self, KEY_FORWARD, OutgoingSample};
+use crate::live::{LiveStats, SharedLive};
 use crate::input::{ImmediateAction, PlayerInput};
 use crate::matchmaker::{GameFound, connect};
 use crate::prediction::LocalPredictor;
@@ -54,6 +56,10 @@ pub struct GameRunOptions {
     pub script: Option<String>,
     /// Optional keepAlive send interval.
     pub keepalive: Option<Duration>,
+    /// Present in 3D mode: shared world/input with the window.
+    pub live: Option<SharedLive>,
+    /// Cache folder for fetched map assets (manifest + map.glb).
+    pub map_cache_dir: PathBuf,
 }
 
 #[derive(Debug, Default)]
@@ -146,7 +152,9 @@ pub async fn run_game(
     opts: GameRunOptions,
 ) -> Result<GameStats> {
     let play = opts.play;
-    LOGGING.store(!play, std::sync::atomic::Ordering::Relaxed);
+    let live = opts.live.clone();
+    let live3d = live.is_some();
+    LOGGING.store(!(play || live3d), std::sync::atomic::Ordering::Relaxed);
     let mut term = if play {
         Some(TerminalUi::enter()?)
     } else {
@@ -155,9 +163,15 @@ pub async fn run_game(
     let mut chat = ChatState::default();
     let url = game_url(found);
     glog!("[game] connecting {url}");
+    if let Some(shared) = &live {
+        shared.lock().status = "Connecting to game server...".to_string();
+    }
     let mut ws = tokio::time::timeout(Duration::from_secs(15), connect(&url))
         .await
         .context("timed out connecting to the game server")??;
+    if let Some(shared) = &live {
+        shared.lock().status = "Connected, joining game...".to_string();
+    }
 
     let mut decoder = Decoder::new();
     let mut world = World::new();
@@ -224,32 +238,77 @@ pub async fn run_game(
                 let _ = ws.close(None).await;
                 break;
             }
-            _ = ui_tick.tick(), if play => {
-                if terminal::poll_terminal(&mut input, &mut chat, &mut world)? {
-                    quit = true;
+            _ = ui_tick.tick(), if play || live.is_some() => {
+                if play {
+                    if terminal::poll_terminal(&mut input, &mut chat, &mut world)? {
+                        quit = true;
+                    }
+                    if quit {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                    if let Some(ui) = term.as_mut() {
+                        let hint = if joined && world.local_alive() {
+                            "Enter = chat.  Hold J to fire.  Arrow keys look around."
+                        } else {
+                            ""
+                        };
+                        ui.draw_game(
+                            &world,
+                            &input,
+                            &stats,
+                            &predictor,
+                            joined,
+                            &chat,
+                            hint,
+                        )?;
+                    }
                 }
-                if quit {
-                    let _ = ws.close(None).await;
-                    break;
-                }
-                if let Some(ui) = term.as_mut() {
-                    let hint = if joined && world.local_alive() {
-                        "Enter = chat.  Hold J to fire.  Arrow keys look around."
-                    } else {
-                        ""
+                if let Some(shared) = &live {
+                    let requested_quit = {
+                        let mut view = shared.lock();
+                        view.joined = joined;
+                        view.alive = alive;
+                        view.my_player_id = my_player_id;
+                        view.predicted = predictor.predicted;
+                        view.predicted_ready = predictor.initialized;
+                        view.stats = LiveStats {
+                            frames_received: stats.frames_received,
+                            packets_decoded: stats.packets_decoded,
+                            players_seen: stats.players_seen,
+                            sync_sent: stats.sync_sent,
+                            actions_sent: stats.actions_sent,
+                            fire: stats.fire,
+                            deaths: stats.deaths,
+                            respawns: stats.respawns,
+                            decode_errors: stats.decode_errors,
+                            last_rtt_ms: stats.last_rtt_ms,
+                            last_prediction_error: stats.last_prediction_error,
+                            prediction_snaps: stats.prediction_snaps,
+                        };
+                        view.world = world.clone();
+                        view.sequence += 1;
+                        view.quit
                     };
-                    ui.draw_game(
-                        &world,
-                        &input,
-                        &stats,
-                        &predictor,
-                        joined,
-                        &chat,
-                        hint,
-                    )?;
+                    if requested_quit {
+                        quit = true;
+                    }
+                    if quit {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
                 }
             }
             _ = sync_tick.tick(), if opts.control && joined => {
+                if let Some(shared) = &live {
+                    let next = {
+                        let mut view = shared.lock();
+                        let next = view.input.clone();
+                        view.input.clear_actions();
+                        next
+                    };
+                    input = next;
+                }
                 if let Some(runner) = script.as_mut() {
                     runner.update(Instant::now(), &mut input);
                 }
@@ -321,6 +380,7 @@ pub async fn run_game(
                 if opts.control
                     && !manual_respawn
                     && !play
+                    && live.is_none()
                     && !alive
                     && last_respawn_request
                         .map_or(true, |t| t.elapsed() >= Duration::from_millis(950))
@@ -388,6 +448,30 @@ pub async fn run_game(
                                     joined = true;
                                     tick.reset();
                                     glog!("[game] joined; sent clientReady + eventModifier; starting 1s ping loop");
+                                    if let Some(shared) = &live {
+                                        {
+                                            let mut view = shared.lock();
+                                            view.joined = true;
+                                            view.map_idx = Some(g.map_idx);
+                                            view.status = "Loading map...".to_string();
+                                        }
+                                        let shared_assets = shared.clone();
+                                        let cache_dir = opts.map_cache_dir.clone();
+                                        tokio::spawn(async move {
+                                            match assets::ensure_map_assets(g.map_idx, &cache_dir).await {
+                                                Ok(dir) => {
+                                                    let mut view = shared_assets.lock();
+                                                    view.map_dir = Some(dir);
+                                                    view.status = "Playing".to_string();
+                                                }
+                                                Err(err) => {
+                                                    let mut view = shared_assets.lock();
+                                                    view.map_error = Some(format!("{err:#}"));
+                                                    view.status = "Map load failed".to_string();
+                                                }
+                                            }
+                                        });
+                                    }
                                     if opts.control {
                                         if manual_respawn {
                                             glog!(
@@ -545,6 +629,9 @@ pub async fn run_game(
                                         pending_samples.clear();
                                         if play {
                                             input.clear_held();
+                                        }
+                                        if let Some(shared) = &live {
+                                            shared.lock().input.clear_held();
                                         }
                                         if opts.control {
                                             if play {
@@ -715,6 +802,20 @@ pub async fn run_game(
 
     drop(term);
     let _ = quit;
+
+    if let Some(shared) = &live {
+        let mut view = shared.lock();
+        view.joined = joined;
+        view.alive = alive;
+        view.predicted = predictor.predicted;
+        view.predicted_ready = predictor.initialized;
+        view.world = world.clone();
+        view.finished = true;
+        if view.error.is_none() {
+            view.status = "Disconnected".to_string();
+        }
+        view.sequence += 1;
+    }
 
     if let Some(path) = &opts.dump_state {
         if let Some(parent) = path.parent() {

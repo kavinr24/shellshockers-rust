@@ -108,6 +108,10 @@ impl PlayerInput {
         self.actions.drain(..).collect()
     }
 
+    pub fn clear_actions(&mut self) {
+        self.actions.clear();
+    }
+
     #[allow(dead_code)]
     pub fn pending_action_count(&self) -> usize {
         self.actions.len()

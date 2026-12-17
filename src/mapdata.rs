@@ -128,6 +128,7 @@ pub struct MapRender {
     #[serde(rename = "FogDensity", default, deserialize_with = "de_f32")]
     pub fog_density: f32,
     #[serde(rename = "AO", default, deserialize_with = "de_f32")]
+    #[allow(dead_code)]
     pub ao: f32,
 }
 
