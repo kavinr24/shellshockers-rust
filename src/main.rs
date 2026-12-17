@@ -4,6 +4,7 @@
 //! game server joinGame handshake -> decode and log live packets.
 
 mod buffer;
+mod control;
 mod game;
 mod matchmaker;
 mod protocol;
@@ -28,6 +29,10 @@ OPTIONS:
   --name <name>        Player name (default: RustyEgg<id mod 1000>)
   --class <0-6>        Loadout/class index (default: 0)
   --seconds <n>        How long to stay in the game (default: 20)
+  --control            Respawn and send live syncMe movement packets
+  --move               Hold forward (W) while alive (implies --control)
+  --yaw <radians>      View yaw for control packets (default: 0)
+  --pitch <radians>    View pitch for control packets (default: 0)
   --hide-badge         Set the hide-badge flag in joinGame
   --list-regions       Only fetch and ping regions, then exit
   -h, --help           Show this help
@@ -46,6 +51,10 @@ struct Args {
     seconds: u64,
     hide_badge: bool,
     list_regions: bool,
+    control: bool,
+    move_forward: bool,
+    yaw: f64,
+    pitch: f64,
 }
 
 impl Default for Args {
@@ -60,6 +69,10 @@ impl Default for Args {
             seconds: 20,
             hide_badge: false,
             list_regions: false,
+            control: false,
+            move_forward: false,
+            yaw: 0.0,
+            pitch: 0.0,
         }
     }
 }
@@ -96,6 +109,21 @@ fn parse_args() -> Result<Args> {
                 parsed.seconds = next_value(&mut args, &arg)?
                     .parse()
                     .context("--seconds must be a non-negative integer")?
+            }
+            "--control" => parsed.control = true,
+            "--move" => {
+                parsed.control = true;
+                parsed.move_forward = true;
+            }
+            "--yaw" => {
+                parsed.yaw = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--yaw must be a number in radians")?
+            }
+            "--pitch" => {
+                parsed.pitch = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--pitch must be a number in radians")?
             }
             "--hide-badge" => parsed.hide_badge = true,
             "--list-regions" | "--regions-only" => parsed.list_regions = true,
@@ -176,6 +204,10 @@ async fn run(args: Args) -> Result<()> {
         class_idx: args.class_idx,
         hide_badge: args.hide_badge,
         duration: Duration::from_secs(args.seconds),
+        control: args.control,
+        move_forward: args.move_forward,
+        yaw: args.yaw,
+        pitch: args.pitch,
     };
     let stats = game::run_game(&found, &session, opts).await?;
     println!(

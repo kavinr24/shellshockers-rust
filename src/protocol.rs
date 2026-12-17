@@ -192,12 +192,11 @@ pub struct ThrowGrenade {
 #[derive(Debug, Clone, Copy)]
 pub struct SyncSample {
     pub control_keys: u8,
+    /// Live 1.2 XOR keymask paired with `control_keys` (W=0x70, S=0x90, A=0x09, D=0x07).
+    pub keymask: u8,
     pub yaw: f32,
     pub pitch: f32,
-    /// Unidentified per-sample byte (around 90..104 in captures).
     pub scale: u8,
-    /// Always 100 in the live capture; purpose unknown.
-    pub reserved: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +308,10 @@ pub enum Packet {
     RemovePlayer {
         player_id: u8,
     },
+    SwapWeapon {
+        player_id: u8,
+        weapon_idx: u8,
+    },
     SpawnItem(SpawnItem),
     Fire(Fire),
     HitThem {
@@ -351,6 +354,10 @@ pub enum Packet {
         player_id: u8,
         db_id: String,
         ip: String,
+    },
+    ChallengeCompleted {
+        player_id: u8,
+        challenge_id: u8,
     },
 }
 
@@ -445,6 +452,14 @@ impl Decoder {
 fn decode_one(kind: CommCode, r: &mut Reader, game_mode: Option<u8>) -> Result<Packet> {
     match kind {
         CommCode::SocketReady => Ok(Packet::SocketReady),
+        CommCode::SwapWeapon => {
+            let player_id = r.u8()?;
+            let weapon_idx = r.u8()?;
+            Ok(Packet::SwapWeapon {
+                player_id,
+                weapon_idx,
+            })
+        }
         CommCode::GameJoined => parse_game_joined(r),
         CommCode::AddPlayer => parse_add_player(r),
         CommCode::RemovePlayer => r.u8().map(|player_id| Packet::RemovePlayer { player_id }),
@@ -490,6 +505,14 @@ fn decode_one(kind: CommCode, r: &mut Reader, game_mode: Option<u8>) -> Result<P
                 player_id,
                 db_id,
                 ip,
+            })
+        }
+        CommCode::ChallengeCompleted => {
+            let player_id = r.u8()?;
+            let challenge_id = r.u8()?;
+            Ok(Packet::ChallengeCompleted {
+                player_id,
+                challenge_id,
             })
         }
         other => Err(anyhow!(
@@ -635,18 +658,18 @@ fn parse_sync_them(r: &mut Reader) -> Result<Packet> {
     let climbing = r.u8()? != 0;
     let mut samples = [SyncSample {
         control_keys: 0,
+        keymask: 0,
         yaw: 0.0,
         pitch: 0.0,
         scale: 0,
-        reserved: 0,
     }; 3];
     for sample in &mut samples {
         *sample = SyncSample {
             control_keys: r.u8()?,
+            keymask: r.u8()?,
             yaw: r.rad_u()?,
             pitch: r.rad()?,
             scale: r.u8()?,
-            reserved: r.u8()?,
         };
     }
     Ok(Packet::SyncThem(SyncThem {
@@ -826,8 +849,10 @@ mod tests {
                 assert!(!s.climbing);
                 assert_eq!(s.samples.len(), 3);
                 assert_eq!(s.samples[0].control_keys, 0xa8);
-                assert_eq!(s.samples[0].scale, 0x63);
-                assert_eq!(s.samples[0].reserved, 0x64);
+                assert_eq!(s.samples[0].keymask, 0x07);
+                assert!((s.samples[0].yaw - 0.325885).abs() < 0.001);
+                assert!((s.samples[0].pitch + 0.029166).abs() < 0.001);
+                assert_eq!(s.samples[0].scale, 0x64);
             }
             other => panic!("unexpected packet: {other:?}"),
         }
@@ -926,6 +951,33 @@ mod tests {
     struct AddPlayerMarkerHelper;
     impl AddPlayerMarkerHelper {
         const ID: u8 = 0;
+    }
+
+    #[test]
+    fn decodes_swap_weapon_and_challenge_completed() {
+        let out = Decoder::new().decode_frame(&hex("00 09 01 3c 07 04"));
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.packets.len(), 2);
+        match &out.packets[0] {
+            Packet::SwapWeapon {
+                player_id,
+                weapon_idx,
+            } => {
+                assert_eq!(*player_id, 9);
+                assert_eq!(*weapon_idx, 1);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        match &out.packets[1] {
+            Packet::ChallengeCompleted {
+                player_id,
+                challenge_id,
+            } => {
+                assert_eq!(*player_id, 7);
+                assert_eq!(*challenge_id, 4);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
     }
 
     #[test]

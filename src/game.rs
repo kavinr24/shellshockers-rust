@@ -1,6 +1,7 @@
 //! Game server connection: binary handshake, ping loop, packet decoding and logging.
 
 use crate::buffer::Writer;
+use crate::control::{self, KEY_FORWARD, OutgoingSample};
 use crate::matchmaker::{GameFound, connect};
 use crate::protocol::{CommCode, Decoder, Packet};
 use crate::session::Session;
@@ -15,6 +16,12 @@ pub struct GameRunOptions {
     pub class_idx: u8,
     pub hide_badge: bool,
     pub duration: Duration,
+    /// Respawn and send live `syncMe` movement packets.
+    pub control: bool,
+    /// Hold forward (`W`) while alive.
+    pub move_forward: bool,
+    pub yaw: f64,
+    pub pitch: f64,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +42,7 @@ pub struct GameStats {
     pub grenades: u64,
     pub reloads: u64,
     pub pings: u64,
+    pub sync_sent: u64,
     pub decode_errors: u64,
     pub last_rtt_ms: Option<u128>,
 }
@@ -86,10 +94,22 @@ pub async fn run_game(
     let mut join_sent = false;
     let mut joined = false;
     let mut ping_sent_at: Option<Instant> = None;
+    let mut my_player_id: Option<u8> = None;
+    let mut coords_key: Option<u16> = None;
+    let mut alive = false;
+    let mut local_state_idx: u8 = 0;
+    let mut last_server_state_idx: u8 = 0;
+    let mut pending_samples: Vec<OutgoingSample> = Vec::with_capacity(3);
+    let mut last_respawn_request: Option<Instant> = None;
+    let mut self_sync_logs: u64 = 0;
+    let mut ack_logs: u64 = 0;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // consume the immediate first tick
+    let mut sync_tick = tokio::time::interval(Duration::from_nanos(33_333_333));
+    sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    sync_tick.tick().await; // consume the immediate first tick
     let sleep = tokio::time::sleep(opts.duration);
     tokio::pin!(sleep);
 
@@ -100,11 +120,46 @@ pub async fn run_game(
                 let _ = ws.close(None).await;
                 break;
             }
+            _ = sync_tick.tick(), if opts.control && joined && alive && coords_key.is_some() => {
+                let key = coords_key.expect("checked by guard");
+                let keys = if opts.move_forward { KEY_FORWARD } else { 0 };
+                let coords = control::encode_view(opts.yaw, opts.pitch, key);
+                pending_samples.push(OutgoingSample { keys, shots: 0, coords });
+                if pending_samples.len() == 3 {
+                    let samples = [
+                        pending_samples[0].clone(),
+                        pending_samples[1].clone(),
+                        pending_samples[2].clone(),
+                    ];
+                    let frame = control::build_sync_me(
+                        last_server_state_idx,
+                        local_state_idx,
+                        &samples,
+                    );
+                    ws.send(Message::Binary(frame.into()))
+                        .await
+                        .context("failed to send syncMe")?;
+                    stats.sync_sent += 1;
+                    local_state_idx = local_state_idx.wrapping_add(3);
+                    pending_samples.clear();
+                }
+            }
             _ = tick.tick(), if joined => {
                 ws.send(Message::Binary(vec![CommCode::Ping as u8].into()))
                     .await
                     .context("failed to send ping")?;
                 ping_sent_at = Some(Instant::now());
+                if opts.control
+                    && !alive
+                    && last_respawn_request
+                        .map_or(true, |t| t.elapsed() >= Duration::from_millis(950))
+                {
+                    ws.send(Message::Binary(control::build_request_respawn().into()))
+                        .await
+                        .context("failed to send requestRespawn")?;
+                    last_respawn_request = Some(Instant::now());
+                    println!("[game] control: sent requestRespawn (retry)");
+                }
             }
             message = ws.next() => {
                 let Some(message) = message else {
@@ -148,6 +203,7 @@ pub async fn run_game(
                                         "[game] gameJoined: player_id={} team={} mode={} map_idx={} player_limit={} owner={} private={}",
                                         g.player_id, g.team, g.game_mode, g.map_idx, g.player_limit, g.is_owner, g.is_private
                                     );
+                                    my_player_id = Some(g.player_id);
                                     ws.send(Message::Binary(vec![CommCode::ClientReady as u8].into()))
                                         .await
                                         .context("failed to send clientReady")?;
@@ -157,10 +213,28 @@ pub async fn run_game(
                                     joined = true;
                                     tick.reset();
                                     println!("[game] joined; sent clientReady + eventModifier; starting 1s ping loop");
+                                    if opts.control {
+                                        ws.send(Message::Binary(control::build_request_respawn().into()))
+                                            .await
+                                            .context("failed to send requestRespawn")?;
+                                        last_respawn_request = Some(Instant::now());
+                                        println!(
+                                            "[game] control: enabled as player #{}; sent requestRespawn (yaw={:.2}, pitch={:.2}, move={})",
+                                            g.player_id, opts.yaw, opts.pitch, opts.move_forward
+                                        );
+                                    }
                                 }
                                 Packet::AddPlayer(p) => {
                                     stats.players_seen += 1;
                                     players.insert(p.id, p.name.clone());
+                                    if my_player_id == Some(p.id) && opts.control && coords_key.is_none() {
+                                        let key = control::coords_key(&p.unique_id);
+                                        coords_key = Some(key);
+                                        println!(
+                                            "[game] control: self unique_id={:?} -> coords key=0x{:04x}",
+                                            p.unique_id, key
+                                        );
+                                    }
                                     println!(
                                         "[game] + player #{} {:?} (safe={:?}) class={} team={} hp={} pos=({:.1},{:.1},{:.1}) map_idx={} mode={}",
                                         p.id, p.name, p.safe_name, p.class_idx, p.team, p.hp,
@@ -173,6 +247,12 @@ pub async fn run_game(
                                     } else {
                                         println!("[game] - player #{player_id} left");
                                     }
+                                }
+                                Packet::SwapWeapon {
+                                    player_id,
+                                    weapon_idx,
+                                } => {
+                                    println!("[game] swapWeapon player={player_id} weapon={weapon_idx}");
                                 }
                                 Packet::SpawnItem(s) => {
                                     stats.spawn_items += 1;
@@ -213,17 +293,39 @@ pub async fn run_game(
                                     if stats.sync_them <= 2 {
                                         let sample = &s.samples[0];
                                         println!(
-                                            "[game] syncThem #{} player={} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} yaw={:.2} pitch={:.2} scale={} tail={}",
+                                            "[game] syncThem #{} player={} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} keymask=0x{:02x} yaw={:.2} pitch={:.2} scale={}",
                                             stats.sync_them, s.player_id, s.pos.x, s.pos.y, s.pos.z, s.climbing,
-                                            sample.control_keys, sample.yaw, sample.pitch, sample.scale, sample.reserved
+                                            sample.control_keys, sample.keymask, sample.yaw, sample.pitch, sample.scale
                                         );
+                                    }
+                                    if my_player_id == Some(s.player_id) {
+                                        let sample = &s.samples[2];
+                                        self_sync_logs += 1;
+                                        if self_sync_logs <= 3 || self_sync_logs % 10 == 0 {
+                                            println!(
+                                                "[game] self syncThem #{self_sync_logs} pos=({:.2},{:.2},{:.2}) climbing={} keys=0x{:02x} keymask=0x{:02x} yaw={:.2} pitch={:.2}",
+                                                s.pos.x, s.pos.y, s.pos.z, s.climbing,
+                                                sample.control_keys, sample.keymask, sample.yaw, sample.pitch
+                                            );
+                                        }
                                     }
                                 }
                                 Packet::SyncMe(s) => {
-                                    println!(
-                                        "[game] syncMe player={} state_idx={} pos=({:.2},{:.2},{:.2}) climbing={}",
-                                        s.player_id, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing
-                                    );
+                                    if opts.control {
+                                        last_server_state_idx = s.server_state_idx;
+                                        ack_logs += 1;
+                                        if ack_logs <= 3 || ack_logs % 10 == 0 {
+                                            println!(
+                                                "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={}",
+                                                s.a, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing
+                                            );
+                                        }
+                                    } else {
+                                        println!(
+                                            "[game] syncMe player={} state_idx={} pos=({:.2},{:.2},{:.2}) climbing={}",
+                                            s.player_id, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing
+                                        );
+                                    }
                                 }
                                 Packet::Die(d) => {
                                     stats.deaths += 1;
@@ -231,6 +333,13 @@ pub async fn run_game(
                                         "[game] die killed={} killer={} cause={} extra=({},{})",
                                         d.killed_id, d.killer_id, d.damage_cause, d.a, d.b
                                     );
+                                    if my_player_id == Some(d.killed_id) {
+                                        alive = false;
+                                        pending_samples.clear();
+                                        if opts.control {
+                                            println!("[game] control: local player died; respawn retry active");
+                                        }
+                                    }
                                 }
                                 Packet::Reload { player_id } => {
                                     stats.reloads += 1;
@@ -245,6 +354,24 @@ pub async fn run_game(
                                         r.player_id, r.pos.x, r.pos.y, r.pos.z,
                                         r.primary_rounds, r.primary_store, r.secondary_rounds, r.secondary_store, r.grenades
                                     );
+                                    if my_player_id == Some(r.player_id) {
+                                        alive = true;
+                                        local_state_idx = 0;
+                                        last_server_state_idx = 0;
+                                        pending_samples.clear();
+                                        self_sync_logs = 0;
+                                        ack_logs = 0;
+                                        if opts.control {
+                                            if coords_key.is_some() {
+                                                println!(
+                                                    "[game] control: respawned; starting 30 Hz syncMe (move={})",
+                                                    opts.move_forward
+                                                );
+                                            } else {
+                                                println!("[game] control: respawned; waiting for own addPlayer unique_id key");
+                                            }
+                                        }
+                                    }
                                 }
                                 Packet::MetaGameState(m) => {
                                     println!(
@@ -300,6 +427,12 @@ pub async fn run_game(
                                 Packet::PlayerInfo { player_id, db_id, ip } => {
                                     println!("[game] playerInfo player={} db_id_len={} ip_len={}", player_id, db_id.len(), ip.len());
                                 }
+                                Packet::ChallengeCompleted {
+                                    player_id,
+                                    challenge_id,
+                                } => {
+                                    println!("[game] challengeCompleted player={player_id} challenge={challenge_id}");
+                                }
                                 Packet::Ping => {
                                     stats.pings += 1;
                                     if let Some(sent_at) = ping_sent_at.take() {
@@ -348,12 +481,13 @@ pub async fn run_game(
     }
 
     println!(
-        "[game] summary: frames={} bytes={} packets={} players_seen={} syncThem={} fire={} hits={} deaths={} respawns={} chat={} spawnItems={} collects={} explosions={} reloads={} pings={} decodeErrors={} lastRttMs={:?}",
+        "[game] summary: frames={} bytes={} packets={} players_seen={} syncThem={} syncSent={} fire={} hits={} deaths={} respawns={} chat={} spawnItems={} collects={} explosions={} reloads={} pings={} decodeErrors={} lastRttMs={:?}",
         stats.frames_received,
         stats.bytes_received,
         stats.packets_decoded,
         stats.players_seen,
         stats.sync_them,
+        stats.sync_sent,
         stats.fire,
         stats.hits,
         stats.deaths,
