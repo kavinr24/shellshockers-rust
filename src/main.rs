@@ -9,6 +9,7 @@ mod game;
 mod matchmaker;
 mod protocol;
 mod session;
+mod world;
 
 use anyhow::{Context, Result, bail};
 use session::Session;
@@ -34,6 +35,7 @@ OPTIONS:
   --yaw <radians>      View yaw for control packets (default: 0)
   --pitch <radians>    View pitch for control packets (default: 0)
   --hide-badge         Set the hide-badge flag in joinGame
+  --dump-state <path>  Write the final world model JSON snapshot to this path
   --list-regions       Only fetch and ping regions, then exit
   -h, --help           Show this help
 
@@ -50,6 +52,7 @@ struct Args {
     class_idx: u8,
     seconds: u64,
     hide_badge: bool,
+    dump_state: Option<PathBuf>,
     list_regions: bool,
     control: bool,
     move_forward: bool,
@@ -68,6 +71,7 @@ impl Default for Args {
             class_idx: 0,
             seconds: 20,
             hide_badge: false,
+            dump_state: None,
             list_regions: false,
             control: false,
             move_forward: false,
@@ -126,6 +130,7 @@ fn parse_args() -> Result<Args> {
                     .context("--pitch must be a number in radians")?
             }
             "--hide-badge" => parsed.hide_badge = true,
+            "--dump-state" => parsed.dump_state = Some(PathBuf::from(next_value(&mut args, &arg)?)),
             "--list-regions" | "--regions-only" => parsed.list_regions = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
@@ -208,6 +213,7 @@ async fn run(args: Args) -> Result<()> {
         move_forward: args.move_forward,
         yaw: args.yaw,
         pitch: args.pitch,
+        dump_state: args.dump_state,
     };
     let stats = game::run_game(&found, &session, opts).await?;
     println!(

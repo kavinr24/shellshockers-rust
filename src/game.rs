@@ -5,9 +5,11 @@ use crate::control::{self, KEY_FORWARD, OutgoingSample};
 use crate::matchmaker::{GameFound, connect};
 use crate::protocol::{CommCode, Decoder, Packet};
 use crate::session::Session;
+use crate::world::World;
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -22,6 +24,7 @@ pub struct GameRunOptions {
     pub move_forward: bool,
     pub yaw: f64,
     pub pitch: f64,
+    pub dump_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +91,7 @@ pub async fn run_game(
         .context("timed out connecting to the game server")??;
 
     let mut decoder = Decoder::new();
+    let mut world = World::new();
     let mut stats = GameStats::default();
     let mut players: HashMap<u8, String> = HashMap::new();
     let mut warned_codes: HashSet<u8> = HashSet::new();
@@ -175,6 +179,7 @@ pub async fn run_game(
                         stats.packets_decoded += outcome.packets.len() as u64;
 
                         for packet in outcome.packets {
+                            world.apply(&packet);
                             match packet {
                                 Packet::Marker(_) => {}
                                 Packet::SocketReady => {
@@ -427,8 +432,8 @@ pub async fn run_game(
                                 }
                                 Packet::ChangeCharacter(c) => {
                                     println!(
-                                        "[game] changeCharacter player={} weapon={} primary={} hat={} color={}",
-                                        c.player_id, c.weapon_idx, c.primary, c.hat, c.shell_color
+                                        "[game] changeCharacter player={} class={} primary={} hat={} color={}",
+                                        c.player_id, c.class_idx, c.primary, c.hat, c.shell_color
                                     );
                                 }
                                 Packet::Pause { player_id } => {
@@ -507,6 +512,18 @@ pub async fn run_game(
                 }
             }
         }
+    }
+
+    if let Some(path) = &opts.dump_state {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create {}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, world.to_json())
+            .with_context(|| format!("failed to write world snapshot {}", path.display()))?;
+        println!("[game] wrote world snapshot to {}", path.display());
     }
 
     println!(

@@ -257,7 +257,7 @@ pub struct Respawn {
     pub grenades: u8,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct KotcState {
     pub stage: u8,
     pub zone_idx: u8,
@@ -307,7 +307,8 @@ pub struct CollectItem {
 #[derive(Debug, Clone)]
 pub struct ChangeCharacter {
     pub player_id: u8,
-    pub weapon_idx: u8,
+    /// Character/loadout class index (0..6), called `selectedGun` in the client.
+    pub class_idx: u8,
     pub primary: u16,
     pub secondary: u16,
     pub shell_color: u8,
@@ -327,7 +328,7 @@ pub struct Chat {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct GameOptions {
     pub gravity: u8,
     pub damage: u8,
@@ -886,7 +887,7 @@ fn parse_collect_item(r: &mut Reader) -> Result<Packet> {
 fn parse_change_character(r: &mut Reader) -> Result<Packet> {
     Ok(Packet::ChangeCharacter(ChangeCharacter {
         player_id: r.u8()?,
-        weapon_idx: r.u8()?,
+        class_idx: r.u8()?,
         primary: r.u16()?,
         secondary: r.u16()?,
         shell_color: r.u8()?,
