@@ -7,6 +7,7 @@ mod buffer;
 mod control;
 mod game;
 mod input;
+mod mapdata;
 mod maps;
 mod matchmaker;
 mod prediction;
@@ -34,6 +35,7 @@ OPTIONS:
   --play-type <0-2>    0 join public, 1 create private, 2 join private (default: 0)
   --map <idx>          Map index 0-115 for create private (requires --play-type 1)
   --list-maps          Print the live map catalog and exit
+  --inspect-map-dir <dir>  Parse a map folder from tools/map_assets.py and print stats
   --name <name>        Player name (default: RustyEgg<id mod 1000>)
   --class <0-6>        Loadout/class index (default: 0)
   --seconds <n>        How long to stay in the game (default: 20; with --play: until Esc)
@@ -67,6 +69,7 @@ struct Args {
     play_type: u8,
     map: Option<u8>,
     list_maps: bool,
+    inspect_map_dir: Option<PathBuf>,
     name: Option<String>,
     class_idx: u8,
     seconds: Option<u64>,
@@ -91,6 +94,7 @@ impl Default for Args {
             play_type: 0,
             map: None,
             list_maps: false,
+            inspect_map_dir: None,
             name: None,
             class_idx: 0,
             seconds: None,
@@ -143,6 +147,9 @@ fn parse_args() -> Result<Args> {
                 parsed.map = Some(idx);
             }
             "--list-maps" => parsed.list_maps = true,
+            "--inspect-map-dir" => {
+                parsed.inspect_map_dir = Some(PathBuf::from(next_value(&mut args, &arg)?))
+            }
             "--name" => parsed.name = Some(next_value(&mut args, &arg)?),
             "--class" => {
                 parsed.class_idx = next_value(&mut args, &arg)?
@@ -223,6 +230,10 @@ fn default_name(session: &Session) -> String {
 async fn run(args: Args) -> Result<()> {
     if args.list_maps {
         maps::print_catalog();
+        return Ok(());
+    }
+    if let Some(dir) = &args.inspect_map_dir {
+        mapdata::inspect_directory(dir)?;
         return Ok(());
     }
     println!("[match] fetching regions from matchmaker...");
