@@ -7,7 +7,11 @@ Notes and context for building a fast desktop Rust client that speaks the live S
 - [[Project Context]] — goal, rules, repo layout, how to run
 - [[Architecture]] — Rust modules and data flow
 - [[Network Protocol]] — endpoints, packet encoding, opcode and packet layouts
+- [[Input and Prediction]] — player input, local prediction, timed scripts, live action checks
+- [[Playable Terminal Client]] — `--play` HUD, radar, chat, controls and current limits
+- [[Map Catalog]] — 116 live maps indexed by `gameJoined.map_idx`
 - [[Wire Captures]] — what was observed from live traffic
+- [[Live Engine and WASM]] — live engine exports, asset pipeline and renderer options
 - [[Roadmap]] — milestones and next steps
 - [[2026-12-16]] — session log
 

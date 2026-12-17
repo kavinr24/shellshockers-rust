@@ -34,9 +34,15 @@ Rust client
 | `src/protocol.rs` | `CommCode` table, packet structs, stacking-aware `Decoder` for server frames |
 | `src/session.rs` | Loads the saved guest session JSON |
 | `src/matchmaker.rs` | Region list, ping probes, `findGame` / `gameFound` JSON over WebSocket |
-| `src/control.rs` | Live 1.2 outgoing control: `keymask`, `coords` view encoder, `coords_key`, `syncMe` and `requestRespawn` builders |
-| `src/game.rs` | Game socket connect, handshake, ping loop, respawn + 30 Hz `syncMe` loop, packet logging/stats |
-| `src/main.rs` | Small CLI, wires the flow together |
+| `src/control.rs` | Live 1.2 outgoing control: `keymask`, `coords` view encoder, `coords_key`, `syncMe`, `requestRespawn`, and one-shot action builders (`swapWeapon`, reload, melee, grenade, chat, switchTeam, changeCharacter, pause, keepAlive) |
+| `src/world.rs` | Live world model from server packets: players, ammo/active slot, items, shots, explosions, feed, scores, mode state (FFA/Teams/Spatula/KOTC); JSON snapshot |
+| `src/input.rs` | `PlayerInput`: held movement/scope bits, fire state, view yaw/pitch, queued `ImmediateAction`, 30 Hz `OutgoingSample` |
+| `src/prediction.rs` | `LocalPredictor`: dead-reckoning movement at 30 Hz, blend/snap reconciliation on `syncMe` acks |
+| `src/script.rs` | `ScriptRunner`: timed live scripts (`wait`, `respawn`, `hold`, `fire`, `yaw`, `swap`, `grenade`, `melee`, `chat`, ...) |
+| `src/terminal.rs` | Playable terminal mode: crossterm raw screen, HUD, radar, scoreboard, feed, chat input, key mapping; pure `render_frame` and `handle_key` tests |
+| `src/maps.rs` | Generated live map catalog (116 entries) from `var oi=[...]`; `gameJoined.map_idx` lookup |
+| `src/game.rs` | Game socket connect, handshake, ping/keepAlive loop, input script/terminal integration, manual action send, prediction reconcile, packet logging/stats |
+| `src/main.rs` | Small CLI (`--play`, `--script`, `--control`, `--move`, `--keepalive`, ...), wires the flow together |
 
 ## Design decisions
 
@@ -46,14 +52,18 @@ Rust client
 - **Stateful decoder:** `metaGameState` layout depends on the current game mode, so `Decoder` remembers `game_mode` from `gameJoined`.
 - **Session bootstrap stays in a browser:** the first login requires Cloudflare Turnstile. The Python helper uses the real web client in Chrome and saves only `{id, firebaseId, sessionId, session}`. The Rust core stays a plain network client.
 - **Browser-like WebSocket headers:** `matchmaker::connect` adds `Origin: https://shellshock.io` and a normal Chrome `User-Agent`. Without them the matchmaker accepted the handshake but closed with code 4444 before `regionList`.
+- **Play mode on crossterm:** `--play` enters raw mode + alternate screen, polls keys every 50 ms inside the Tokio select loop, redraws a padded full frame, and restores the terminal on `Drop`. Logs are suppressed in play mode with a module `LOGGING` flag so they do not corrupt the screen.
+- **SyncMe active slot:** server acks report ammo for the active slot and do not echo our own swap; `World::pending_swap` waits two acks before switching slot.
+- **MetaGameState Spatula length:** parser reads 12 payload bytes; leftover `0x2f` in 14-byte frames is parsed as a separate packet.
 
-## Planned layers
+## Layer status
 
-1. **Network core** (now): join, receive, decode, keepalive, basic outgoing actions (respawn + movement + view are working live).
-2. **World model:** players, positions, weapons, ammo, items, game state per mode.
-3. **Input/controller:** mouse/keyboard to `syncMe` key bits and view angles.
-4. **Render/audio:** native GPU renderer for maps, eggs and effects (engine choice TBD).
-5. **Desktop UI:** server browser, settings, account/services (friends, loadout, shop).
+1. **Network core** (done): live join, decode, ping, keepAlive, all core outgoing actions.
+2. **World model** (done for live play): players, ammo, items, feed, mode state, map lookup; JSON snapshot.
+3. **Input/controller** (done for terminal): keyboard bits, view arrows, script runner, actions; local prediction (dead reckoning). Mouse aim waits for the renderer.
+4. **Playable terminal client** (alpha done): HUD, radar, scoreboard, chat, controls. See [[Playable Terminal Client]].
+5. **Render/audio** (next): live engine uses WASM + `models/map.glb` + map JSON/lightmap; renderer choice likely wgpu. See [[Live Engine and WASM]].
+6. **Desktop UI** (planned): server browser, settings, account/services (friends, loadout, shop), embedded auth flow.
 
 ## Open questions
 
@@ -64,4 +74,4 @@ Rust client
 
 ## Linked notes
 
-[[Project Context]] · [[Network Protocol]] · [[Wire Captures]] · [[Roadmap]]
+[[Project Context]] · [[Network Protocol]] · [[Input and Prediction]] · [[Playable Terminal Client]] · [[Map Catalog]] · [[Wire Captures]] · [[Live Engine and WASM]] · [[Roadmap]]

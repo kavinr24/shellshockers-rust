@@ -70,12 +70,12 @@ Handshake after that:
 
 1. Server sends `gameJoined` (`0x13`) with 8 bytes after the code:
    `playerId u8, team u8, gameMode u8, mapIdx u8, playerLimit u8, isOwner u8, isPrivate u8, unused u8`.
-   Captured example: `13 0e 02 02 40 12 00 00 00` → id 14, team 2, mode 2 (Spatula), map 64, limit 18, not owner, public.
+   Captured example: `13 0e 02 02 40 12 00 00 00` → id 14, team 2, mode 2 (Spatula), map 64, limit 18, not owner, public. `map_idx` indexes the 116-entry live map catalog (`src/maps.rs`); map 64 is "Mud Gulch Eggsmas" (`mudGulchc`). See [[Map Catalog]].
 2. Client sends `clientReady` (`0x2f`) and `eventModifier` (`0x1b`), each a single byte.
 3. Server may send `27` (`eventModifier`) once.
 4. Client sends `ping` (`0x05`) about once per second; server echoes `ping` (`0x05`). This is also the heartbeat.
 5. Server sends `addPlayer` records, including the local player. The last four characters of the local player's `unique_id` are parsed as a base-36 `u16`; that value is the per-player `coords` XOR key.
-6. Client sends `requestRespawn` (`0x30`); server answers `respawn` (`0x2c`). While alive the client sends `syncMe` (`0x36`) with three 30 Hz samples every 100 ms.
+6. Client sends `requestRespawn` (`0x30`); server answers `respawn` (`0x2c`). While alive the client sends `syncMe` (`0x36`) with three 30 Hz samples every 100 ms. One-shot actions (`reload`, `swapWeapon`, `melee`, `throwGrenade`, `chat`, `pause`, `switchTeam`, `changeCharacter`, `keepAlive`) can be sent as separate short frames; see below.
 
 ### Binary encoding (current client)
 
@@ -104,7 +104,7 @@ Live 1.2 quirks found in captures:
 
 - **`0x3e` (62) marker before `addPlayer`:** captured frames contain `3e 15 ...` where `15` is `addPlayer` (21). Some `addPlayer` packets appear without the marker. Decoder treats a lone `0x3e` followed by `0x15` as a one-byte marker and then parses `addPlayer`.
 - **`syncThem` samples are 8 bytes** in live 1.2: `keys u8, keymask u8, yaw radU u24, pitch rad u16, scale u8` (yolkbot 1.5's 7-byte layout has no `keymask` byte).
-- **`metaGameState` in Spatula mode is 14 bytes** total including the opcode: 12 known bytes + 1 extra byte (observed `2f`), not 12+opcode.
+- **`metaGameState` Spatula frames are 13 or 14 bytes**: the packet payload is 12 bytes (13 total including opcode). Some 14-byte frames are followed by a lone `0x2f` (`clientReady`) byte. Earlier "extra byte" theory was wrong; the decoder now reads the 12-byte payload and parses any following `0x2f` as a separate `Packet::ClientReady`.
 
 ## 4. Opcodes (`CommCode`)
 
@@ -159,7 +159,7 @@ All layouts are payload after the opcode byte.
 | 44 | respawn | `id u8, seed u16, x/y/z float, primaryRounds u8, primaryStore u8, secondaryRounds u8, secondaryStore u8, grenades u8` (15 bytes total) |
 | 45 | respawnDenied | none |
 | 47 | clientReady | none (client → server) |
-| 53 | metaGameState | mode-dependent; Spatula: `team1 u16, team2 u16, x/y/z float, controlledBy u8, controlledByTeam u8, extra u8` (14 bytes total) |
+| 53 | metaGameState | mode-dependent; Spatula: `team1 u16, team2 u16, x/y/z float, controlledBy u8, controlledByTeam u8` (12 payload bytes; a trailing `0x2f` byte in some frames is a separate packet) |
 | 54 | syncMe | `id u8, echoedLocalStateIdx u8, serverStateIdx u8, x/y/z float, climbing u8, 0x1e, 0xf0` (13 bytes total) |
 | 55 | explode | `itemType u8, item u16, x/y/z float, damage u8, radius float` (13 bytes total) |
 | 57 | musicInfo | longString |
@@ -220,19 +220,46 @@ The web client builds at 30 Hz and sends every 3 ticks (100 ms). The server `syn
 
 Verified against 750 captured outgoing samples from three sessions (`input_probe`, `view_probe`, `play_live2`) with zero encode/decode mismatches.
 
+### Outgoing one-shot action frames (live 1.2)
+
+Captured with `tools/capture_action_probe.py` and checked in live script runs (`--script`):
+
+| Action | Wire bytes | Notes |
+| --- | --- | --- |
+| `reload` | `2b` | Opcode 43, no payload |
+| `swapWeapon` | `00 <slot 0/1>` | Opcode 0 + target slot. Server does not echo your own swap to you; `syncMe` ack shows the new active slot's ammo |
+| `melee` | `18` | Opcode 24, no payload |
+| `throwGrenade` | `19 <float power>` | Opcode 25 + 2-byte fixed float 0..1 (`power=0.5` → `19 00 80`, tap captured `19 00 00`, script power 0.5 broadcast by server) |
+| `chat` | `22 <string>` | Opcode 34 + UTF-16 string. Guest accounts may be muted/ignored by server |
+| `switchTeam` | `0d` | Opcode 13, no payload; works while waiting to respawn |
+| `changeCharacter` | `0e <class 0-6>` | Opcode 14 + class index |
+| `pause` | `0f` | Opcode 15, no payload |
+| `keepAlive` | `38` | Opcode 56, no payload; builder live-sent on a timer with no errors |
+| `requestRespawn` | `30` | Opcode 48, no payload |
+
+Fire has no separate one-shot frame: hold fire by setting `KEY_FIRE` (32) and `shots=1` in each 30 Hz `syncMe` sample (verified in captured mouse-hold traffic).
+
+### `syncMe` reply ammo and active slot
+
+Live `syncMe` acks include `rounds` and `store` for the **currently active weapon slot** (not always slot 0). After the client sends `swapWeapon(1)`, the server's next ack may still describe the old slot, then the following ack describes the new slot. `World::request_local_swap` waits two acks before switching `active_slot`, so acks are stored in the right slot. Details in [[Input and Prediction]].
+
 ### metaGameState (53) in Spatula mode
 
-Capture: `35 02 00 02 00 0c 01 fe 04 bb 05 ff ff 2f`
-→ team1 = 2, team2 = 2, x = 0x010c/256 = 1.05, y = 0x04fe/256 = 4.99, z = 0x05bb/256 = 5.73, controlledBy = 255, controlledByTeam = 255, extra = 47.
-The extra byte is probably new in 1.2 (cooldown/timer?); the decoder consumes it so stacked packets stay aligned.
+Captures:
+- 14-byte frame: `35 02 00 02 00 0c 01 fe 04 bb 05 ff ff 2f` → `metaGameState` (12 payload bytes) + separate `0x2f` (`clientReady`).
+- 13-byte frame: `35 03 00 00 00 2e 09 00 02 6e 09 01 02` → only `metaGameState`.
+
+Payload decode: team1 = 2, team2 = 2, x = 0x010c/256 = 1.05, y = 0x04fe/256 = 4.99, z = 0x05bb/256 = 5.73, controlledBy = 255, controlledByTeam = 255. `0x2f` is **not** part of metaGameState; the decoder now emits `MetaGameState` and then parses the leftover byte as `Packet::ClientReady`.
 
 ## 6. Sources
 
 - Live client JS: `https://shellshock.io/js/shellshock.js` (save to `analysis/raw/shellshock.js`)
 - yolkbot 1.5.12 npm package (`analysis/raw/yolkbot/package/dist/packets/*.js`) — layouts for older/near-current packets
 - LegacyShell repo/wiki (`server-game`, `src/shell/comm.js`, `wire-protocol.md`) — useful concepts, but older numeric format; do not trust its float scale
-- Live captures from `tools/capture_web.py` (see [[Wire Captures]])
+- Live captures from `tools/capture_web.py` and probe tools (see [[Wire Captures]])
+- Live map catalog from `var oi=[...]` in `shellshock.js`; extractor `tools/extract_map_catalog.py` (see [[Map Catalog]])
+- Live engine research: `render_bg.wasm` and asset pipeline (see [[Live Engine and WASM]])
 
 ## Linked notes
 
-[[Project Context]] · [[Architecture]] · [[Wire Captures]] · [[Roadmap]]
+[[Project Context]] · [[Architecture]] · [[Input and Prediction]] · [[Playable Terminal Client]] · [[Map Catalog]] · [[Wire Captures]] · [[Live Engine and WASM]] · [[Roadmap]]

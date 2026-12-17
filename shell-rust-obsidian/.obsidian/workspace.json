@@ -6,6 +6,7 @@
       {
         "id": "d9d73d1f779aba06",
         "type": "tabs",
+        "dimension": 22.098765432098766,
         "children": [
           {
             "id": "d23159d28092c7d0",
@@ -26,6 +27,7 @@
       {
         "id": "a6e9fc725caa93c0",
         "type": "tabs",
+        "dimension": 77.90123456790124,
         "children": [
           {
             "id": "1fc17530f80052c3",
@@ -47,8 +49,7 @@
               "title": "New tab"
             }
           }
-        ],
-        "currentTab": 1
+        ]
       }
     ],
     "direction": "vertical"
@@ -212,8 +213,13 @@
       "bases:Create new base": false
     }
   },
-  "active": "a07d7679d586c5ef",
+  "active": "1fc17530f80052c3",
   "lastOpenFiles": [
+    "10 Architecture/Map Catalog.md",
+    "20 Research/Live Engine and WASM.md",
+    "10 Architecture/Input and Prediction.md",
+    "10 Architecture/Playable Terminal Client.md",
+    "20 Research/Wire Captures.md",
     "Welcome.md"
   ]
 }
