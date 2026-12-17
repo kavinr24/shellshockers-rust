@@ -104,11 +104,26 @@ define_comm_codes! {
 /// Live 1.2 servers put this byte in front of some `addPlayer` records (code 62 in the JS enum).
 pub const ADD_PLAYER_MARKER: u8 = 0x3e;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub struct Vec3 {
     pub x: f32,
     pub y: f32,
     pub z: f32,
+}
+
+impl Vec3 {
+    pub fn distance(self, other: Vec3) -> f32 {
+        let dx = self.x - other.x;
+        let dy = self.y - other.y;
+        let dz = self.z - other.z;
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
+    pub fn horizontal_distance(self, other: Vec3) -> f32 {
+        let dx = self.x - other.x;
+        let dz = self.z - other.z;
+        (dx * dx + dz * dz).sqrt()
+    }
 }
 
 #[allow(dead_code)]
@@ -186,7 +201,7 @@ pub struct Fire {
 pub struct ThrowGrenade {
     pub player_id: u8,
     pub origin: Vec3,
-    pub dir: Vec3,
+    pub velocity: Vec3,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -210,12 +225,15 @@ pub struct SyncThem {
 #[derive(Debug, Clone)]
 pub struct SyncMe {
     pub player_id: u8,
-    pub a: u8,
+    /// Echo of the local state index the server is acknowledging.
+    pub local_state_idx: u8,
     pub server_state_idx: u8,
     pub pos: Vec3,
     pub climbing: bool,
-    pub b: u8,
-    pub c: u8,
+    /// Primary weapon rounds in the magazine (live 1.2 `SyncMeOut.rounds`).
+    pub rounds: u8,
+    /// Primary weapon reserve ammo (live 1.2 `SyncMeOut.store`).
+    pub store: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -239,6 +257,15 @@ pub struct Respawn {
     pub grenades: u8,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KotcState {
+    pub stage: u8,
+    pub zone_idx: u8,
+    pub team_capturing: u8,
+    pub capture_progress: u16,
+    pub num_capturing: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct MetaGameState {
     pub team1: u16,
@@ -246,7 +273,18 @@ pub struct MetaGameState {
     pub spatula_pos: Vec3,
     pub controlled_by: u8,
     pub controlled_by_team: u8,
+    /// Live 1.2 Spatula-only trailing byte (usage not confirmed yet).
     pub extra: u8,
+    /// King of the Coop capture state, present only in KOTC games.
+    pub kotc: Option<KotcState>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HitMeHardBoiled {
+    pub shield: u8,
+    pub hp: u8,
+    pub dx: f32,
+    pub dz: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -324,12 +362,31 @@ pub enum Packet {
         dz: f32,
     },
     ThrowGrenade(ThrowGrenade),
+    Melee {
+        player_id: u8,
+    },
+    SwitchTeam {
+        player_id: u8,
+        team: u8,
+    },
     SyncThem(SyncThem),
     SyncMe(SyncMe),
     Die(Die),
+    BeginShellStreak {
+        player_id: u8,
+        streak: u8,
+    },
+    EndShellStreak {
+        player_id: u8,
+        streak: u8,
+    },
     Reload {
         player_id: u8,
     },
+    UpdateBalance {
+        balance: u32,
+    },
+    HitMeHardBoiled(HitMeHardBoiled),
     Respawn(Respawn),
     MetaGameState(MetaGameState),
     Explode(Explode),
@@ -466,6 +523,12 @@ fn decode_one(kind: CommCode, r: &mut Reader, game_mode: Option<u8>) -> Result<P
         CommCode::SpawnItem => parse_spawn_item(r),
         CommCode::Fire => parse_fire(r),
         CommCode::ThrowGrenade => parse_throw_grenade(r),
+        CommCode::Melee => r.u8().map(|player_id| Packet::Melee { player_id }),
+        CommCode::SwitchTeam => {
+            let player_id = r.u8()?;
+            let team = r.u8()?;
+            Ok(Packet::SwitchTeam { player_id, team })
+        }
         CommCode::HitThem => {
             let player_id = r.u8()?;
             let hp = r.u8()?;
@@ -480,7 +543,30 @@ fn decode_one(kind: CommCode, r: &mut Reader, game_mode: Option<u8>) -> Result<P
         CommCode::SyncThem => parse_sync_them(r),
         CommCode::SyncMe => parse_sync_me(r),
         CommCode::Die => parse_die(r),
+        CommCode::BeginShellStreak => {
+            let player_id = r.u8()?;
+            let streak = r.u8()?;
+            Ok(Packet::BeginShellStreak { player_id, streak })
+        }
+        CommCode::EndShellStreak => {
+            let player_id = r.u8()?;
+            let streak = r.u8()?;
+            Ok(Packet::EndShellStreak { player_id, streak })
+        }
         CommCode::Reload => r.u8().map(|player_id| Packet::Reload { player_id }),
+        CommCode::UpdateBalance => r.u32().map(|balance| Packet::UpdateBalance { balance }),
+        CommCode::HitMeHardBoiled => {
+            let shield = r.u8()?;
+            let hp = r.u8()?;
+            let dx = r.float()?;
+            let dz = r.float()?;
+            Ok(Packet::HitMeHardBoiled(HitMeHardBoiled {
+                shield,
+                hp,
+                dx,
+                dz,
+            }))
+        }
         CommCode::Respawn => parse_respawn(r),
         CommCode::MetaGameState => parse_meta_game_state(r, game_mode),
         CommCode::Explode => parse_explode(r),
@@ -648,7 +734,7 @@ fn parse_throw_grenade(r: &mut Reader) -> Result<Packet> {
     Ok(Packet::ThrowGrenade(ThrowGrenade {
         player_id: r.u8()?,
         origin: parse_vec3(r)?,
-        dir: parse_vec3(r)?,
+        velocity: parse_vec3(r)?,
     }))
 }
 
@@ -683,12 +769,12 @@ fn parse_sync_them(r: &mut Reader) -> Result<Packet> {
 fn parse_sync_me(r: &mut Reader) -> Result<Packet> {
     Ok(Packet::SyncMe(SyncMe {
         player_id: r.u8()?,
-        a: r.u8()?,
+        local_state_idx: r.u8()?,
         server_state_idx: r.u8()?,
         pos: parse_vec3(r)?,
         climbing: r.u8()? != 0,
-        b: r.u8()?,
-        c: r.u8()?,
+        rounds: r.u8()?,
+        store: r.u8()?,
     }))
 }
 
@@ -717,6 +803,26 @@ fn parse_respawn(r: &mut Reader) -> Result<Packet> {
 
 fn parse_meta_game_state(r: &mut Reader, game_mode: Option<u8>) -> Result<Packet> {
     match game_mode {
+        // FFA: the older client does not read any fields from this packet.
+        Some(0) => Ok(Packet::MetaGameState(MetaGameState {
+            team1: 0,
+            team2: 0,
+            spatula_pos: Vec3::default(),
+            controlled_by: 0,
+            controlled_by_team: 0,
+            extra: 0,
+            kotc: None,
+        })),
+        // Teams: two u16 team scores.
+        Some(1) => Ok(Packet::MetaGameState(MetaGameState {
+            team1: r.u16()?,
+            team2: r.u16()?,
+            spatula_pos: Vec3::default(),
+            controlled_by: 0,
+            controlled_by_team: 0,
+            extra: 0,
+            kotc: None,
+        })),
         // Spatula (2): live 1.2 sends one extra trailing byte that older clients do not consume.
         Some(2) => {
             let team1 = r.u16()?;
@@ -732,6 +838,26 @@ fn parse_meta_game_state(r: &mut Reader, game_mode: Option<u8>) -> Result<Packet
                 controlled_by,
                 controlled_by_team,
                 extra,
+                kotc: None,
+            }))
+        }
+        // King of the Coop: capture state + two team scores (older 1.x layout).
+        Some(3) => {
+            let kotc = KotcState {
+                stage: r.u8()?,
+                zone_idx: r.u8()?,
+                team_capturing: r.u8()?,
+                capture_progress: r.u16()?,
+                num_capturing: r.u8()?,
+            };
+            Ok(Packet::MetaGameState(MetaGameState {
+                team1: r.u8()? as u16,
+                team2: r.u8()? as u16,
+                spatula_pos: Vec3::default(),
+                controlled_by: 0,
+                controlled_by_team: 0,
+                extra: 0,
+                kotc: Some(kotc),
             }))
         }
         other => bail!("unsupported metaGameState layout for game mode {other:?}"),
@@ -1006,6 +1132,162 @@ mod tests {
                 assert_eq!(m.controlled_by, 255);
                 assert_eq!(m.controlled_by_team, 255);
                 assert_eq!(m.extra, 0x2f);
+                assert!(m.kotc.is_none());
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_live_sync_me_ack_with_rounds_and_store() {
+        let frame = hex("36 09 00 c4 80 12 00 04 80 03 00 1e f0");
+        assert_eq!(frame.len(), 13);
+        let out = Decoder::new().decode_frame(&frame);
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        match &out.packets[0] {
+            Packet::SyncMe(s) => {
+                assert_eq!(s.player_id, 9);
+                assert_eq!(s.local_state_idx, 0);
+                assert_eq!(s.server_state_idx, 196);
+                assert!((s.pos.x - 18.5).abs() < 0.001);
+                assert!((s.pos.y - 4.0).abs() < 0.001);
+                assert!((s.pos.z - 3.5).abs() < 0.001);
+                assert!(!s.climbing);
+                assert_eq!(s.rounds, 30);
+                assert_eq!(s.store, 240);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_live_melee_grenade_streak_and_balance_packets() {
+        let mut decoder = Decoder::new();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&hex("18 0e")); // melee player 14
+        frame.extend_from_slice(&hex("19 00 fc 07 36 03 37 11 4a 00 f8 ff ef ff")); // grenade
+        frame.extend_from_slice(&hex("26 01 08")); // beginShellStreak player 1 streak 8
+        frame.extend_from_slice(&hex("27 0f 01")); // endShellStreak player 15 streak 1
+        frame.extend_from_slice(&hex("2a 78 56 34 12")); // updateBalance 5000000000? 0x12345678
+        let out = decoder.decode_frame(&frame);
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.packets.len(), 5);
+        assert!(matches!(out.packets[0], Packet::Melee { player_id: 14 }));
+        match &out.packets[1] {
+            Packet::ThrowGrenade(g) => {
+                assert_eq!(g.player_id, 0);
+                assert!((g.origin.x - 7.984375).abs() < 0.001);
+                assert!((g.origin.z - 17.214844).abs() < 0.001);
+                assert!((g.velocity.x - 0.2890625).abs() < 0.001);
+                assert!((g.velocity.z + 0.06640625).abs() < 0.001);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        assert!(matches!(
+            out.packets[2],
+            Packet::BeginShellStreak {
+                player_id: 1,
+                streak: 8
+            }
+        ));
+        assert!(matches!(
+            out.packets[3],
+            Packet::EndShellStreak {
+                player_id: 15,
+                streak: 1
+            }
+        ));
+        assert!(matches!(
+            out.packets[4],
+            Packet::UpdateBalance {
+                balance: 0x1234_5678
+            }
+        ));
+    }
+
+    #[test]
+    fn decodes_live_swap_team_chat_pause_and_hardboiled() {
+        let mut decoder = Decoder::new();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&hex("00 05 01")); // swapWeapon player 5 weapon 1
+        frame.extend_from_slice(&hex("0d 05 02")); // switchTeam player 5 team 2
+        frame.extend_from_slice(&hex("0f 07")); // pause player 7
+        let mut chat = Writer::new();
+        chat.u8(CommCode::Chat as u8);
+        chat.u8(12);
+        chat.u8(12);
+        chat.string("turn off stat");
+        frame.extend_from_slice(&chat.into_bytes());
+        frame.extend_from_slice(&hex("3a 64 5a 80 00 00 00")); // hitMeHardBoiled shield 100, hp 90, dx 0.5, dz 0.0
+        let out = decoder.decode_frame(&frame);
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.packets.len(), 5);
+        assert!(matches!(
+            out.packets[0],
+            Packet::SwapWeapon {
+                player_id: 5,
+                weapon_idx: 1
+            }
+        ));
+        assert!(matches!(
+            out.packets[1],
+            Packet::SwitchTeam {
+                player_id: 5,
+                team: 2
+            }
+        ));
+        assert!(matches!(out.packets[2], Packet::Pause { player_id: 7 }));
+        match &out.packets[3] {
+            Packet::Chat(c) => {
+                assert_eq!(c.player_id, 12);
+                assert_eq!(c.flags, 12);
+                assert_eq!(c.text, "turn off stat");
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        match &out.packets[4] {
+            Packet::HitMeHardBoiled(h) => {
+                assert_eq!(h.shield, 100);
+                assert_eq!(h.hp, 90);
+                assert!((h.dx - 0.5).abs() < 0.001);
+                assert!(h.dz.abs() < 0.001);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decodes_team_and_kotc_meta_states() {
+        let mut decoder = Decoder::new();
+        let joined_teams = hex("13 01 01 01 10 12 00 00 00");
+        assert!(decoder.decode_frame(&joined_teams).error.is_none());
+        let out = decoder.decode_frame(&hex("35 05 00 03 00"));
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        match &out.packets[0] {
+            Packet::MetaGameState(m) => {
+                assert_eq!(m.team1, 5);
+                assert_eq!(m.team2, 3);
+                assert!(m.kotc.is_none());
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+
+        let mut decoder = Decoder::new();
+        let joined_kotc = hex("13 02 02 03 10 12 00 00 00");
+        assert!(decoder.decode_frame(&joined_kotc).error.is_none());
+        // stage 2, zone 1, teamCapturing 2, progress 1500 (0x05dc), numCapturing 3, scores 4 and 5
+        let out = decoder.decode_frame(&hex("35 02 01 02 dc 05 03 04 05"));
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        match &out.packets[0] {
+            Packet::MetaGameState(m) => {
+                let k = m.kotc.expect("kotc state");
+                assert_eq!(k.stage, 2);
+                assert_eq!(k.zone_idx, 1);
+                assert_eq!(k.team_capturing, 2);
+                assert_eq!(k.capture_progress, 1500);
+                assert_eq!(k.num_capturing, 3);
+                assert_eq!(m.team1, 4);
+                assert_eq!(m.team2, 5);
             }
             other => panic!("unexpected packet: {other:?}"),
         }

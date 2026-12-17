@@ -17,8 +17,13 @@ pub const KEY_LEFT: u8 = 4;
 /// Key bit for strafe right (`D`).
 pub const KEY_RIGHT: u8 = 8;
 /// Key bit for jump (`Space`).
-#[allow(dead_code)]
 pub const KEY_JUMP: u8 = 16;
+/// Key bit for primary fire (`MOUSE 0`).
+pub const KEY_FIRE: u8 = 32;
+/// Key bit for melee (`F`).
+pub const KEY_MELEE: u8 = 64;
+/// Key bit for scope/aim (`Shift`).
+pub const KEY_SCOPE: u8 = 128;
 
 /// Base64-like alphabet used by the `coords` view string.
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -167,6 +172,59 @@ pub fn build_request_respawn() -> Vec<u8> {
     vec![CommCode::RequestRespawn as u8]
 }
 
+/// Build `swapWeapon` (opcode 0 + target weapon index 0/1). Live frame: `00 01`.
+pub fn build_swap_weapon(weapon_idx: u8) -> Vec<u8> {
+    vec![CommCode::SwapWeapon as u8, weapon_idx]
+}
+
+/// Build `melee` (opcode 24, no payload). Live frame: `18`.
+pub fn build_melee() -> Vec<u8> {
+    vec![CommCode::Melee as u8]
+}
+
+/// Build `throwGrenade` (opcode 25 + 2-byte fixed float power 0..1).
+///
+/// A normal quick throw from the live client was captured as `19 00 00`.
+pub fn build_throw_grenade(power: f32) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(CommCode::ThrowGrenade as u8);
+    w.float(power.clamp(0.0, 1.0));
+    w.into_bytes()
+}
+
+/// Build `reload` (opcode 43, no payload). Live frame: `2b`.
+pub fn build_reload() -> Vec<u8> {
+    vec![CommCode::Reload as u8]
+}
+
+/// Build `chat` (opcode 34 + UTF-16 string). Guest accounts may be muted by the server.
+pub fn build_chat(message: &str) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(CommCode::Chat as u8);
+    w.string(message);
+    w.into_bytes()
+}
+
+/// Build `switchTeam` (opcode 13, no payload). Only works while waiting to respawn.
+pub fn build_switch_team() -> Vec<u8> {
+    vec![CommCode::SwitchTeam as u8]
+}
+
+/// Build `changeCharacter` (opcode 14 + class index).
+pub fn build_change_character(class_idx: u8) -> Vec<u8> {
+    vec![CommCode::ChangeCharacter as u8, class_idx]
+}
+
+/// Build `pause` (opcode 15, no payload).
+pub fn build_pause() -> Vec<u8> {
+    vec![CommCode::Pause as u8]
+}
+
+/// Build `keepAlive` (opcode 56, no payload).
+pub fn build_keep_alive() -> Vec<u8> {
+    vec![CommCode::KeepAlive as u8]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,7 +240,23 @@ mod tests {
         assert_eq!(keymask(KEY_FORWARD | KEY_RIGHT), 0x77);
         assert_eq!(keymask(KEY_BACK | KEY_RIGHT), 0x97);
         assert_eq!(keymask(KEY_JUMP), 0x00);
+        assert_eq!(keymask(KEY_FIRE | KEY_MELEE | KEY_SCOPE), 0x00);
         assert_eq!(keymask(KEY_JUMP | KEY_FORWARD), 0x70);
+    }
+
+    #[test]
+    fn action_packets_match_live_captures() {
+        assert_eq!(build_swap_weapon(1), vec![0x00, 0x01]);
+        assert_eq!(build_melee(), vec![0x18]);
+        assert_eq!(build_throw_grenade(0.0), vec![0x19, 0x00, 0x00]);
+        assert_eq!(build_throw_grenade(1.0), vec![0x19, 0x00, 0x01]);
+        assert_eq!(build_throw_grenade(9.0), vec![0x19, 0x00, 0x01]);
+        assert_eq!(build_reload(), vec![0x2b]);
+        assert_eq!(build_switch_team(), vec![0x0d]);
+        assert_eq!(build_pause(), vec![0x0f]);
+        assert_eq!(build_keep_alive(), vec![0x38]);
+        assert_eq!(build_change_character(3), vec![0x0e, 0x03]);
+        assert_eq!(&build_chat("gg")[..], &[34, 2, b'g', 0, b'g', 0]);
     }
 
     #[test]
@@ -222,7 +296,11 @@ mod tests {
         let frame = build_sync_me(
             0x2c,
             0x03,
-            &[sample(KEY_FORWARD, 'A'), sample(0, 'B'), sample(KEY_FORWARD, 'A')],
+            &[
+                sample(KEY_FORWARD, 'A'),
+                sample(0, 'B'),
+                sample(KEY_FORWARD, 'A'),
+            ],
         );
         assert_eq!(frame.len(), 66);
         assert_eq!(&frame[..3], &[54, 0x2c, 0x03]);

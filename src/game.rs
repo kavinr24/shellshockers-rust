@@ -275,8 +275,30 @@ pub async fn run_game(
                                 Packet::ThrowGrenade(g) => {
                                     stats.grenades += 1;
                                     println!(
-                                        "[game] throwGrenade player={} origin=({:.1},{:.1},{:.1})",
-                                        g.player_id, g.origin.x, g.origin.y, g.origin.z
+                                        "[game] throwGrenade player={} origin=({:.1},{:.1},{:.1}) vel=({:.2},{:.2},{:.2})",
+                                        g.player_id, g.origin.x, g.origin.y, g.origin.z,
+                                        g.velocity.x, g.velocity.y, g.velocity.z
+                                    );
+                                }
+                                Packet::Melee { player_id } => {
+                                    println!("[game] melee player={player_id}");
+                                }
+                                Packet::SwitchTeam { player_id, team } => {
+                                    println!("[game] switchTeam player={player_id} team={team}");
+                                }
+                                Packet::BeginShellStreak { player_id, streak } => {
+                                    println!("[game] beginShellStreak player={player_id} streak={streak}");
+                                }
+                                Packet::EndShellStreak { player_id, streak } => {
+                                    println!("[game] endShellStreak player={player_id} streak={streak}");
+                                }
+                                Packet::UpdateBalance { balance } => {
+                                    println!("[game] updateBalance balance={balance}");
+                                }
+                                Packet::HitMeHardBoiled(h) => {
+                                    println!(
+                                        "[game] hitMeHardBoiled shield={} hp={} knock=({:.2},{:.2})",
+                                        h.shield, h.hp, h.dx, h.dz
                                     );
                                 }
                                 Packet::HitThem { player_id, hp } => {
@@ -316,14 +338,14 @@ pub async fn run_game(
                                         ack_logs += 1;
                                         if ack_logs <= 3 || ack_logs % 10 == 0 {
                                             println!(
-                                                "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={}",
-                                                s.a, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing
+                                                "[game] syncMe ack local={} server_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{}",
+                                                s.local_state_idx, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store
                                             );
                                         }
                                     } else {
                                         println!(
-                                            "[game] syncMe player={} state_idx={} pos=({:.2},{:.2},{:.2}) climbing={}",
-                                            s.player_id, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing
+                                            "[game] syncMe player={} state_idx={} pos=({:.2},{:.2},{:.2}) climbing={} ammo={}/{}",
+                                            s.player_id, s.server_state_idx, s.pos.x, s.pos.y, s.pos.z, s.climbing, s.rounds, s.store
                                         );
                                     }
                                 }
@@ -374,11 +396,18 @@ pub async fn run_game(
                                     }
                                 }
                                 Packet::MetaGameState(m) => {
-                                    println!(
-                                        "[game] metaGameState: team1={} team2={} spatula=({:.2},{:.2},{:.2}) controlled_by={} team={} extra={}",
-                                        m.team1, m.team2, m.spatula_pos.x, m.spatula_pos.y, m.spatula_pos.z,
-                                        m.controlled_by, m.controlled_by_team, m.extra
-                                    );
+                                    if let Some(k) = &m.kotc {
+                                        println!(
+                                            "[game] metaGameState KOTC: stage={} zone={} capturing_team={} progress={} capturing={} scores={}/{}",
+                                            k.stage, k.zone_idx, k.team_capturing, k.capture_progress, k.num_capturing, m.team1, m.team2
+                                        );
+                                    } else {
+                                        println!(
+                                            "[game] metaGameState: team1={} team2={} spatula=({:.2},{:.2},{:.2}) controlled_by={} team={} extra={}",
+                                            m.team1, m.team2, m.spatula_pos.x, m.spatula_pos.y, m.spatula_pos.z,
+                                            m.controlled_by, m.controlled_by_team, m.extra
+                                        );
+                                    }
                                 }
                                 Packet::Explode(e) => {
                                     stats.explosions += 1;
