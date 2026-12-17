@@ -400,6 +400,8 @@ pub enum Packet {
     },
     Chat(Chat),
     GameOptions(GameOptions),
+    /// Server asks the private-game owner to send its `gameOptions`.
+    RequestGameOptions,
     MusicInfo(String),
     Ping,
     EventModifier,
@@ -576,6 +578,7 @@ fn decode_one(kind: CommCode, r: &mut Reader, game_mode: Option<u8>) -> Result<P
         CommCode::GameAction => r.u8().map(|action| Packet::GameAction { action }),
         CommCode::Chat => parse_chat(r),
         CommCode::GameOptions => parse_game_options(r),
+        CommCode::RequestGameOptions => Ok(Packet::RequestGameOptions),
         CommCode::MusicInfo => r.long_string().map(Packet::MusicInfo),
         CommCode::Ping => Ok(Packet::Ping),
         CommCode::EventModifier => Ok(Packet::EventModifier),
@@ -1099,6 +1102,16 @@ mod tests {
             }
             other => panic!("unexpected packet: {other:?}"),
         }
+    }
+
+    #[test]
+    fn decodes_request_game_options_as_single_byte_packet() {
+        let mut decoder = Decoder::new();
+        let out = decoder.decode_frame(&[0x12, 0x05]);
+        assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
+        assert_eq!(out.packets.len(), 2);
+        assert!(matches!(out.packets[0], Packet::RequestGameOptions));
+        assert!(matches!(out.packets[1], Packet::Ping));
     }
 
     #[test]

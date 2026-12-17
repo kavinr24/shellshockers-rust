@@ -770,6 +770,7 @@ impl World {
             }
             Packet::PlayerInfo { .. }
             | Packet::ChallengeCompleted { .. }
+            | Packet::RequestGameOptions
             | Packet::EventModifier
             | Packet::MusicInfo(_)
             | Packet::Ping

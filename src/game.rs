@@ -639,6 +639,15 @@ pub async fn run_game(
                                     stats.chat += 1;
                                     glog!("[game] chat player={} flags={} {:?}", c.player_id, c.flags, c.text);
                                 }
+                                Packet::RequestGameOptions => {
+                                    let frame = control::build_default_game_options();
+                                    ws.send(Message::Binary(frame.into()))
+                                        .await
+                                        .context("failed to send gameOptions")?;
+                                    glog!(
+                                        "[game] requestGameOptions -> sent default gameOptions (gravity=4 damage=4 regen=4 flags=0)"
+                                    );
+                                }
                                 Packet::GameOptions(g) => {
                                     glog!(
                                         "[game] gameOptions gravity={}/4 damage={}/4 regen={}/4 flags={} disabled={:?}",

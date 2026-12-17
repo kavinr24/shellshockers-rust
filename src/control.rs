@@ -226,6 +226,32 @@ pub fn build_keep_alive() -> Vec<u8> {
     vec![CommCode::KeepAlive as u8]
 }
 
+/// Build `gameOptions` (opcode 16) to answer the server's `requestGameOptions` (0x12)
+/// as the private-game owner. Payload: gravity, damage, health regen, flags, 7 weapon-disabled bytes.
+pub fn build_game_options(
+    gravity: u8,
+    damage: u8,
+    health_regen: u8,
+    flags: u8,
+    weapons_disabled: [u8; 7],
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(CommCode::GameOptions as u8);
+    w.u8(gravity);
+    w.u8(damage);
+    w.u8(health_regen);
+    w.u8(flags);
+    for slot in weapons_disabled {
+        w.u8(slot);
+    }
+    w.into_bytes()
+}
+
+/// Default live private-game settings (normal gravity/damage/regen, no flags, all weapons on).
+pub fn build_default_game_options() -> Vec<u8> {
+    build_game_options(4, 4, 4, 0, [0; 7])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +282,10 @@ mod tests {
         assert_eq!(build_switch_team(), vec![0x0d]);
         assert_eq!(build_pause(), vec![0x0f]);
         assert_eq!(build_keep_alive(), vec![0x38]);
+        assert_eq!(
+            build_default_game_options(),
+            vec![0x10, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
         assert_eq!(build_change_character(3), vec![0x0e, 0x03]);
         assert_eq!(&build_chat("gg")[..], &[34, 2, b'g', 0, b'g', 0]);
     }
