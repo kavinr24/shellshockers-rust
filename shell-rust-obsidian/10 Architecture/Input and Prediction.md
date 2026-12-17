@@ -12,12 +12,14 @@ Modules: `src/input.rs`, `src/prediction.rs`, `src/script.rs`. Added in commit `
 
 ## LocalPredictor (`src/prediction.rs`)
 
-- Dead-reckoning horizontal prediction at 30 Hz from held movement bits and view yaw.
+- Dead-reckoning horizontal prediction at 30 Hz from held movement bits and view yaw, using the live map `CollisionGrid` when loaded (`LocalPredictor.collision: Option<Arc<CollisionGrid>>`).
 - Yaw convention from live data: forward = `(-sin(yaw), -cos(yaw))`, right = `(cos(yaw), -sin(yaw))`; diagonal input is normalised.
-- Constants: `MOVE_SPEED = 5.8`, `SNAP_DISTANCE = 1.25`, `CORRECTION_BLEND = 0.35`.
-- `reset(pos)` on local respawn; `step(dt, yaw, keys)` every 30 Hz tick; `reconcile(server_pos, false)` on `syncMe` acks. Small errors blend 35% per ack; errors over 1.25 units snap and increment `snaps`.
-- This is not full physics (no gravity/jump/stairs/collision); live runs showed it tracks walking on flat ground with `predErr` often 0.01–0.03, and snaps at walls/ledges.
-- Live check (2026-12-16, `--move --seconds 9`, player #11): 1,227 packets, 0 decode errors, 76 sync frames sent, 16 snaps, final `predErr=1.20` after walking into geometry. Script run earlier: `predErr` 1.03 on stairs, then 0.01.
+- Constants: `MOVE_SPEED = 1.55` (measured from live acks; the earlier 5.8 guess caused constant pull-back), `SNAP_DISTANCE = 1.0`, `CORRECTION_BLEND = 0.35` (legacy no-ack path only), `HISTORY_CAP = 300`.
+- `reset(pos)` on local respawn; `step(dt, yaw, keys)` every 30 Hz tick stores `HistoryStep { state_idx, keys, yaw, dt, pos }` with `state_idx` wrapping at 255 like the wire field.
+- `reconcile(server_pos, Some(local_state_idx), false)` on `syncMe` acks: find the history step with that state index, rewind to the server position, replay all newer unacked steps through the same movement/collision, update their stored positions and set `predicted`. The error is measured at the acked state, not against the already-ahead prediction. Duplicate/stale acks are ignored (height still synced). Without an ack index, old blend/snap logic stays for tests.
+- Ack mapping observed live: ack `L` is the server position after `L` local samples (ack 0 = start; 3 = after 3 samples); live sends 3 samples per 100 ms.
+- This is not full physics (no gravity/jump/vertical collision); collision is horizontal circle-vs-cell with per-axis sliding, radius 0.32. `.wedge` stairs are not solid, so they are walk-through for now.
+- Live check (2026-12-16, `--move --seconds 9`, uswest): `predErr` 0.00 at first acks, 0.07, then 0.15 with `predSnaps=0`; 970 packets, 0 decode errors. Earlier build with speed 5.8 had `predErr` 0.58–1.39 and snaps at walls. Final live-window test on map 64 showed forward movement and blocking at a wall in both top-down and first-person views.
 
 ## ScriptRunner (`src/script.rs`)
 

@@ -63,8 +63,13 @@
 - [x] Live 3D verification: private map 64 movement/fire/reload/clean quit; public Teams game with 13 players, scoreboard, name tags, death overlay; uncached map 59 manifest download (1,026 prefabs, 510,259 verts, 302,417 tris).
 - [x] First-person EggK-47 viewmodel (camera-space boxes, recoil, bob) and refined scoreboard columns.
 - [x] Scope zoom/mask/reticle (`V`), muzzle flash, reload indicator, red damage flash, remote-player position smoothing, thinner tracers; 58 tests.
+- [x] Collision grid, ack-replay prediction, top-down camera, camera height and lighting/white-spot fixes; live verified; 63 tests.
 - [ ] Decode lightmap format and skybox textures; apply full lighting/AO.
-- [ ] Local map collision/physics (walls, jump arc) to avoid server snaps.
+- [x] Local horizontal map collision (`src/collision.rs`: solid manifest cells, circle radius 0.32, per-axis slide, map bounds) wired into prediction; jump/vertical physics and stairs still open.
+- [x] Ack-replay prediction (`MOVE_SPEED=1.55`, rewind to `local_state_idx`, replay unacked inputs); live headless `predErr` 0.00–0.15, 0 snaps (was 0.58–1.39 with snaps).
+- [x] Camera height fix (`EYE_HEIGHT=0.22` above egg centre) and top-down camera (`--topdown` / `M`, FOV 58, egg/base/aim dots/`YOU` tag, mouse Y ignored).
+- [x] Render/lighting fix: skip uncolored child collider meshes (removes white spots/strips), sky gradient / dark slate void, hemisphere ambient, tone mapping, subtle colour variation.
+- [ ] Local jump arc, vertical collision and stair climbing.
 - [ ] Real player/weapon/item models (`models/egg.glb` needs Draco decode), animations, grenade arc, hit markers.
 - [ ] Audio (gunshots, footsteps, UI).
 - [ ] Main menu, server/region/map picker, settings, account/loadout UI.
