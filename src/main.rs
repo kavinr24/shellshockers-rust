@@ -32,6 +32,8 @@ OPTIONS:
   --region <id>        Region id, e.g. uswest (default: lowest measured ping)
   --game-type <0-3>    0 FFA, 1 Teams, 2 Spatula, 3 KOTC (default: 2)
   --play-type <0-2>    0 join public, 1 create private, 2 join private (default: 0)
+  --map <idx>          Map index 0-115 for create private (requires --play-type 1)
+  --list-maps          Print the live map catalog and exit
   --name <name>        Player name (default: RustyEgg<id mod 1000>)
   --class <0-6>        Loadout/class index (default: 0)
   --seconds <n>        How long to stay in the game (default: 20; with --play: until Esc)
@@ -63,6 +65,8 @@ struct Args {
     region: Option<String>,
     game_type: u8,
     play_type: u8,
+    map: Option<u8>,
+    list_maps: bool,
     name: Option<String>,
     class_idx: u8,
     seconds: Option<u64>,
@@ -85,6 +89,8 @@ impl Default for Args {
             region: None,
             game_type: 2,
             play_type: 0,
+            map: None,
+            list_maps: false,
             name: None,
             class_idx: 0,
             seconds: None,
@@ -124,6 +130,19 @@ fn parse_args() -> Result<Args> {
                     .parse()
                     .context("--play-type must be 0..2")?
             }
+            "--map" => {
+                let idx: u8 = next_value(&mut args, &arg)?
+                    .parse()
+                    .context("--map must be a map index 0..115")?;
+                if maps::map_info(idx).is_none() {
+                    bail!(
+                        "--map index {idx} is not in the live map catalog (0..{})",
+                        maps::MAPS.len() - 1
+                    );
+                }
+                parsed.map = Some(idx);
+            }
+            "--list-maps" => parsed.list_maps = true,
             "--name" => parsed.name = Some(next_value(&mut args, &arg)?),
             "--class" => {
                 parsed.class_idx = next_value(&mut args, &arg)?
@@ -191,6 +210,9 @@ fn parse_args() -> Result<Args> {
     if parsed.play && parsed.script.is_some() {
         bail!("--play and --script cannot be used together");
     }
+    if parsed.map.is_some() && parsed.play_type != 1 {
+        bail!("--map requires --play-type 1 (create private)");
+    }
     Ok(parsed)
 }
 
@@ -199,6 +221,10 @@ fn default_name(session: &Session) -> String {
 }
 
 async fn run(args: Args) -> Result<()> {
+    if args.list_maps {
+        maps::print_catalog();
+        return Ok(());
+    }
     println!("[match] fetching regions from matchmaker...");
     let mut regions = matchmaker::fetch_regions().await?;
     println!("[match] probing {} regions...", regions.len());
@@ -239,6 +265,7 @@ async fn run(args: Args) -> Result<()> {
         &chosen.id,
         args.play_type,
         args.game_type,
+        args.map,
     )
     .await?;
     println!(

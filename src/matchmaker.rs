@@ -160,15 +160,16 @@ pub fn choose_region<'a>(regions: &'a [Region], requested: Option<&str>) -> Resu
         .with_context(|| "the matchmaker returned no regions")
 }
 
-/// Send `findGame` and wait for `gameFound`.
-pub async fn find_game(
+/// Build the `findGame` JSON request. `map` is only sent for create-private
+/// (`playType = 1`), matching the live web client.
+pub fn find_game_request(
     session_id: &str,
     region: &str,
     play_type: u8,
     game_type: u8,
-) -> Result<GameFound> {
-    let mut ws = connect(MATCHMAKER_URL).await?;
-    let request = json!({
+    map: Option<u8>,
+) -> Value {
+    let mut request = json!({
         "command": "findGame",
         "region": region,
         "playType": play_type,
@@ -176,6 +177,24 @@ pub async fn find_game(
         "sessionId": session_id,
         "noobLobby": false,
     });
+    if play_type == 1 {
+        if let Some(map_idx) = map {
+            request["map"] = json!(map_idx);
+        }
+    }
+    request
+}
+
+/// Send `findGame` and wait for `gameFound`.
+pub async fn find_game(
+    session_id: &str,
+    region: &str,
+    play_type: u8,
+    game_type: u8,
+    map: Option<u8>,
+) -> Result<GameFound> {
+    let mut ws = connect(MATCHMAKER_URL).await?;
+    let request = find_game_request(session_id, region, play_type, game_type, map);
     send_json(&mut ws, &request).await?;
 
     let found = tokio::time::timeout(Duration::from_secs(20), async {
@@ -203,7 +222,28 @@ pub async fn find_game(
     Ok(found)
 }
 
-/// Print the region table and return the chosen region.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_game_request_adds_map_only_for_create_private() {
+        let request = find_game_request("session-id", "useast", 1, 2, Some(64));
+        assert_eq!(request["command"], "findGame");
+        assert_eq!(request["playType"], 1);
+        assert_eq!(request["gameType"], 2);
+        assert_eq!(request["map"], 64);
+        assert_eq!(request["noobLobby"], false);
+
+        let public = find_game_request("session-id", "useast", 0, 2, Some(64));
+        assert!(public.get("map").is_none());
+
+        let no_map = find_game_request("session-id", "useast", 1, 3, None);
+        assert!(no_map.get("map").is_none());
+    }
+}
+
+/// Print the region table.
 pub fn print_regions(regions: &[Region]) {
     println!("{:<10} {:<40} {:>8}", "REGION", "SUBDOMAIN", "PING");
     for region in regions {

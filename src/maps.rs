@@ -1537,6 +1537,38 @@ pub fn map_info(idx: u8) -> Option<&'static MapInfo> {
     MAPS.get(idx as usize)
 }
 
+/// Print the map catalog as a table for `--list-maps`.
+pub fn print_catalog() {
+    println!(
+        "{:>3}  {:<18} {:<26} {:>2}  {:<7} MODES",
+        "IDX", "FILENAME", "NAME", "PL", "AVAIL"
+    );
+    for (idx, map) in MAPS.iter().enumerate() {
+        let mut modes = Vec::new();
+        if map.modes.ffa {
+            modes.push("FFA");
+        }
+        if map.modes.teams {
+            modes.push("Teams");
+        }
+        if map.modes.spatula {
+            modes.push("Spatula");
+        }
+        if map.modes.king {
+            modes.push("King");
+        }
+        println!(
+            "{:>3}  {:<18} {:<26} {:>2}  {:<7} {}",
+            idx,
+            map.filename,
+            map.name,
+            map.num_players,
+            map.availability,
+            modes.join(",")
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1555,6 +1587,10 @@ mod tests {
         assert_eq!(mud.filename, "mudGulchc");
         assert_eq!(mud.num_players, 14);
         assert!(mud.modes.spatula && mud.modes.king && mud.modes.ffa && mud.modes.teams);
+        let maze = map_info(59).unwrap();
+        assert_eq!(maze.name, "Maze Runner Eggsmas");
+        assert_eq!(maze.filename, "mazerunnerc");
+        assert_eq!(maze.hash, "1epkcbe77ti");
         assert_eq!(map_info(115).unwrap().name, "Zoomies");
         assert!(map_info(116).is_none());
     }
