@@ -7,6 +7,7 @@ mod buffer;
 mod control;
 mod game;
 mod input;
+mod maps;
 mod matchmaker;
 mod prediction;
 mod protocol;

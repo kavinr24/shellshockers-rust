@@ -371,9 +371,12 @@ pub async fn run_game(
                                     }
                                 }
                                 Packet::GameJoined(g) => {
+                                    let map_name = crate::maps::map_info(g.map_idx)
+                                        .map(|m| m.name)
+                                        .unwrap_or("unknown");
                                     glog!(
-                                        "[game] gameJoined: player_id={} team={} mode={} map_idx={} player_limit={} owner={} private={}",
-                                        g.player_id, g.team, g.game_mode, g.map_idx, g.player_limit, g.is_owner, g.is_private
+                                        "[game] gameJoined: player_id={} team={} mode={} map_idx={} map={:?} player_limit={} owner={} private={}",
+                                        g.player_id, g.team, g.game_mode, g.map_idx, map_name, g.player_limit, g.is_owner, g.is_private
                                     );
                                     my_player_id = Some(g.player_id);
                                     ws.send(Message::Binary(vec![CommCode::ClientReady as u8].into()))

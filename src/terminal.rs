@@ -283,8 +283,11 @@ pub fn render_frame(
         .unwrap_or("connecting");
     let map = world
         .map_idx()
-        .map(|idx| idx.to_string())
-        .unwrap_or_else(|| "-".to_string());
+        .map(|idx| match world.map_info() {
+            Some(info) => format!("#{} {}", idx, info.name),
+            None => format!("#{}", idx),
+        })
+        .unwrap_or_else(|| "#-".to_string());
     let limit = world.joined.as_ref().map(|j| j.player_limit).unwrap_or(0);
     let rtt = stats
         .last_rtt_ms
@@ -292,7 +295,7 @@ pub fn render_frame(
         .unwrap_or_else(|| "n/a".to_string());
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!(
-        "SHELL SHOCKERS (terminal) | {} | map #{} | score {}-{} | players {}/{} | rtt {} | pkts {} | err {}",
+        "SHELL SHOCKERS (terminal) | {} | map {} | score {}-{} | players {}/{} | rtt {} | pkts {} | err {}",
         mode,
         map,
         world.team1,
@@ -1001,7 +1004,7 @@ mod tests {
         assert!(lines.iter().all(|line| line.chars().count() == 96));
         assert!(frame.contains("SHELL SHOCKERS (terminal)"));
         assert!(frame.contains("YOU #7 Hero [Blue] HP 100 ALIVE | EggK-47 18/200"));
-        assert!(frame.contains("Spatula | map #28 | score 3-4"));
+        assert!(frame.contains("Spatula | map #28 Dirt Eggsmas | score 3-4"));
         assert!(frame.contains("RADAR 22u"));
         assert!(frame.contains("PLAYERS 2/18"));
         assert!(frame.contains("Hero"));

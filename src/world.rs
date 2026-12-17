@@ -385,6 +385,10 @@ impl World {
         self.joined.as_ref().map(|j| j.map_idx)
     }
 
+    pub fn map_info(&self) -> Option<&'static crate::maps::MapInfo> {
+        self.map_idx().and_then(crate::maps::map_info)
+    }
+
     pub fn push_feed(&mut self, kind: &str, text: impl Into<String>) {
         self.seq += 1;
         self.feed.push_back(FeedEntry {
@@ -788,12 +792,15 @@ impl World {
             is_owner: g.is_owner,
             is_private: g.is_private,
         });
+        let map_name = crate::maps::map_info(g.map_idx)
+            .map(|m| m.name)
+            .unwrap_or("Unknown map");
         self.push_feed(
             "system",
             format!(
-                "Joined {} on map {} (#{})",
+                "Joined {} on {} (#{})",
                 game_mode_name(g.game_mode),
-                g.map_idx,
+                map_name,
                 g.map_idx
             ),
         );
